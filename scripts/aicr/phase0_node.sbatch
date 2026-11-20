@@ -5,7 +5,7 @@
 #   sbatch scripts/aicr/phase0_node.sbatch                    # everything
 #   STAGES="cache gates" sbatch scripts/aicr/phase0_node.sbatch   # subset (order kept): tokenize merge cache gates
 #
-# 1. tokenize : 64 tasks (2 sources x 32) over 7 concurrent processes x 16 threads (online: parquet downloads)
+# 1. tokenize : 46 tasks (FineWeb-Edu 14 = its 14 parquet files, OWT 32) over 7 concurrent processes (online: parquet downloads)
 # 2. merge    : tokens/l1b/{train,val}.npy (+ meta, sha256)
 # 3. cache    : cache_l1b (ChunkNorm calibration, train slice, val) + cache_l1b_wt (WikiText OOD) via collect_v2
 #               (the same pipeline as scale-1's cache_s1; every contiguous range is 50/50 FineWeb-Edu / OWT)
@@ -26,7 +26,6 @@
 set -euo pipefail
 
 STAGES="${STAGES:-tokenize merge cache gates}"
-N_TASKS="${N_TASKS:-32}"
 PAR="${PAR:-7}"
 CONFIG="${CONFIG:-configs/llama1b.yaml}"
 SDAF_REPO="${SDAF_REPO:-$HOME/SDAF}"
@@ -45,12 +44,16 @@ echo "phase0 job=${SLURM_JOB_ID:-local} node=$(hostname) git=$(git rev-parse --s
 nvidia-smi -L || true
 
 stage_tokenize() {
-  export N_TASKS TOK_ROOT="$TOK"
-  seq 0 $((2 * N_TASKS - 1)) | xargs -P "$PAR" -I{} bash -c '
-    idx={}; srcs=(fineweb_edu owt); src=${srcs[$((idx / '"$N_TASKS"'))]}; task=$((idx % '"$N_TASKS"'))
-    echo "[tok] idx=$idx source=$src task=$task"
-    python scripts/aicr/tokenize_shard.py --source "$src" --task "$task" --n-tasks '"$N_TASKS"' --out "$TOK_ROOT/l1b_parts" \
-      > "'"$SDAF_LOGS"'/tok-$idx.log" 2>&1 || { echo "[tok] FAILED idx=$idx (see tok-$idx.log)"; exit 255; }'
+  # Per-source task counts: sample/10BT has only 14 parquet files (a task needs >= 1 file; with 32 tasks the
+  # quota would fall 56% short), OWT has 80. The shard quota is source_quota / n_tasks, so n_tasks is per source.
+  export TOK_ROOT="$TOK"
+  { for t in $(seq 0 $((${N_TASKS_FW:-14} - 1))); do echo "fineweb_edu $t ${N_TASKS_FW:-14}"; done
+    for t in $(seq 0 $((${N_TASKS_OWT:-32} - 1))); do echo "owt $t ${N_TASKS_OWT:-32}"; done; } \
+  | xargs -P "$PAR" -L 1 bash -c '
+    src=$0; task=$1; n=$2; tag="${src}_${task}"
+    echo "[tok] source=$src task=$task/$n"
+    python scripts/aicr/tokenize_shard.py --source "$src" --task "$task" --n-tasks "$n" --out "$TOK_ROOT/l1b_parts" \
+      > "'"$SDAF_LOGS"'/tok-$tag.log" 2>&1 || { echo "[tok] FAILED $tag (see tok-$tag.log)"; exit 255; }'
 }
 
 stage_merge() {
