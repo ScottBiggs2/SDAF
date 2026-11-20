@@ -18,6 +18,8 @@ cache_v2:                 # geometry shared with the stream producer
   p_min: 32
   seed: 1401
   n_calibration_seq: 1000 # ChunkNorm fit sequences
+  seqs_per_shard: 16      # 16 seqs x 64 pos x ~1 MB = ~1 GB shards (phase0_node.sbatch assumes this: train slice shards 0-19, val 20-29)
+  val_shards: 10
   val_positions: 5000
 
 stream:

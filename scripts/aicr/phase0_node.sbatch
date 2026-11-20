@@ -1,0 +1,91 @@
+#!/bin/bash
+# Phase 0a/0c in ONE whole-node job (the `cpu` partition is saturated: 16-CPU asks start ~3 days out, while
+# `b200-fullnode` starts within hours and gives 120 CPUs): tokenize -> merge -> build caches -> gates.
+#
+#   sbatch scripts/aicr/phase0_node.sbatch                    # everything
+#   STAGES="cache gates" sbatch scripts/aicr/phase0_node.sbatch   # subset (order kept): tokenize merge cache gates
+#
+# 1. tokenize : 64 tasks (2 sources x 32) over 7 concurrent processes x 16 threads (online: parquet downloads)
+# 2. merge    : tokens/l1b/{train,val}.npy (+ meta, sha256)
+# 3. cache    : cache_l1b (ChunkNorm calibration, train slice, val) + cache_l1b_wt (WikiText OOD) via collect_v2
+#               (the same pipeline as scale-1's cache_s1; every contiguous range is 50/50 FineWeb-Edu / OWT)
+# 4. gates    : devel_smoke.sbatch gates (audit, parity, bench, 2k-step smokes) on GPUs 0-1
+# Interpretation of the gates' output is a human checkpoint: this job does not decide n_steps.
+#SBATCH --job-name=phase0
+#SBATCH --partition=b200-fullnode
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:8
+#SBATCH --cpus-per-task=112
+#SBATCH --mem=1200G
+#SBATCH --time=08:00:00
+#SBATCH --exclusive
+#SBATCH --no-requeue
+#SBATCH --output=/scratch/%u/specdec_af_llama/logs/%x-%j.out
+#SBATCH --error=/scratch/%u/specdec_af_llama/logs/%x-%j.err
+set -euo pipefail
+
+STAGES="${STAGES:-tokenize merge cache gates}"
+N_TASKS="${N_TASKS:-32}"
+PAR="${PAR:-7}"
+CONFIG="${CONFIG:-configs/llama1b.yaml}"
+SDAF_REPO="${SDAF_REPO:-$HOME/SDAF}"
+export AICR_HF_OFFLINE=0          # tokenize downloads parquet shards; the cache stage re-enables offline below
+export AICR_WANDB="${AICR_WANDB:-off}"
+# shellcheck disable=SC1091
+source "$SDAF_REPO/scripts/aicr/aicr_env.sh"
+cd "$SDAF_REPO"
+TOK="$SDAF_ROOT/tokens"
+CACHE="$SDAF_ROOT/cache_l1b"
+CACHE_WT="$SDAF_ROOT/cache_l1b_wt"
+export HF_TOKEN="${HF_TOKEN:-$(cat "$HOME/.cache/huggingface/token")}"
+export TOKENIZERS_PARALLELISM=true RAYON_NUM_THREADS=16
+mkdir -p "$TOK" "$SDAF_LOGS"
+echo "phase0 job=${SLURM_JOB_ID:-local} node=$(hostname) git=$(git rev-parse --short HEAD 2>/dev/null || echo n/a) stages=[$STAGES]"
+nvidia-smi -L || true
+
+stage_tokenize() {
+  export N_TASKS TOK_ROOT="$TOK"
+  seq 0 $((2 * N_TASKS - 1)) | xargs -P "$PAR" -I{} bash -c '
+    idx={}; srcs=(fineweb_edu owt); src=${srcs[$((idx / '"$N_TASKS"'))]}; task=$((idx % '"$N_TASKS"'))
+    echo "[tok] idx=$idx source=$src task=$task"
+    python scripts/aicr/tokenize_shard.py --source "$src" --task "$task" --n-tasks '"$N_TASKS"' --out "$TOK_ROOT/l1b_parts" \
+      > "'"$SDAF_LOGS"'/tok-$idx.log" 2>&1 || { echo "[tok] FAILED idx=$idx (see tok-$idx.log)"; exit 255; }'
+}
+
+stage_merge() {
+  python scripts/aicr/tokenize_merge.py --parts "$TOK/l1b_parts" --root "$TOK/l1b"
+  ls -la "$TOK/l1b"
+}
+
+stage_cache() {
+  export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1          # Llama is in the local snapshot (download_assets.sh)
+  export CUDA_VISIBLE_DEVICES=0
+  local C=(python -m specdec_af.data.collect_v2 --config "$CONFIG" --cache-dir "$CACHE")
+  # train slice 320 seqs x 64 pos = 20.5k positions (shards 0000-0019); val 160 seqs = 10.2k positions (shards 0020-0029)
+  "${C[@]}" --stage calibration --tokens "$TOK/l1b/train.npy" --interleave
+  "${C[@]}" --stage main --tokens "$TOK/l1b/train.npy" --interleave --n-seq 320 --shard-offset 0 --no-write-split
+  "${C[@]}" --stage main --tokens "$TOK/l1b/val.npy" --interleave --n-seq 160 --seq-offset 0 --shard-offset 20 --val-shards 10
+  "${C[@]}" --stage roundtrip
+  cat "$CACHE/split.json"; du -sh "$CACHE"
+  # WikiText-103 validation (OOD): a non-fatal extra; its ChunkNorm stats are copied from the main cache.
+  if HF_DATASETS_OFFLINE=1 python -m specdec_af.data.collect_v2 --config "$CONFIG" --cache-dir "$CACHE_WT" --stage main \
+        --split validation --n-seq 160 --val-shards 10; then
+    cp -n "$CACHE/chunk_norm_stats.pt" "$CACHE_WT/" 2>/dev/null || true
+    du -sh "$CACHE_WT"
+  else
+    echo "WARN: WikiText OOD cache failed; E1/E4 OOD splits will be skipped until it is built" >&2
+  fi
+}
+
+stage_gates() {
+  unset CUDA_VISIBLE_DEVICES
+  export CONFIG
+  bash scripts/aicr/devel_smoke.sbatch
+}
+
+for s in $STAGES; do
+  echo "=== phase0 stage: $s  $(date -Is) ==="
+  "stage_$s"
+done
+echo "phase0: DONE $(date -Is)"

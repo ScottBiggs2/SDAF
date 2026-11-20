@@ -83,10 +83,9 @@ append_extra() { [[ -n "${1:-}" && -f "$1" ]] && cat "$1" || true; }
 phase_all() {
   say "# --- 0. pre-flight (devel; needs 'wandb login' done once) ---"
   submit J_PRE "$A/preflight.sbatch"
-  say "# --- 1. tokenize (other package; CPU/small asks) ---"
-  submit J_TOK "$TOKENIZE_SCRIPT"
-  say "# --- 2. gates: audit, parity, bench, 2k-step smokes (devel) ---"
-  submit J_GATES --dependency=afterok:"$J_PRE":"$J_TOK" "$A/devel_smoke.sbatch"
+  say "# --- 1+2. phase0 (one whole-node job): tokenize 8B tok -> merge -> caches -> gates (audit, parity, bench, smokes) ---"
+  say "# (the cpu partition is saturated, so tokenization runs on the node's 112 CPUs; tokenize_submit.sh stays as a fallback)"
+  submit J_GATES --dependency=afterok:"$J_PRE" "$A/phase0_node.sbatch"
   say "# [REVIEW] read gate JSONs; fix n_steps / loss weights / batch before the sweep results are used"
   say "# --- 3. VAE capacity sweep (4 arms x 2 GPU, one fullnode job) ---"
   ENVV+=(ARMS_FILE="$SWEEP_ARMS" N_STEPS=30000 SEED="$SEED")
