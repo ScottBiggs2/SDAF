@@ -2,12 +2,12 @@
 
   - :func:`frechet_distance` — FD between two sample sets (Gaussian fit;
     ``tr √(Σ₁Σ₂)`` via the eigenvalues of ``√Σ₁ Σ₂ √Σ₁``, float64, no scipy).
-    Biased at N ≈ 5k for d = 768–1,536, hence:
+    Biased at N ≈ 5k for d = 768–2,048+, hence:
   - :func:`kid` — unbiased MMD² with the cubic polynomial kernel
     ``(x·y/d + 1)³`` (Bińkowski et al. 2018), averaged over random subsets;
     the primary small-N statistic.
-  - :func:`residual_stream` — per-block residual-stream output ``[N, 12, 768]``
-    rebuilt from a raw trace: ``r₀ = boundary_in(0)``,
+  - :func:`residual_stream` — per-block residual-stream output ``[N, n_layers, d_model]``
+    (GPT-2: 12 x 768; Llama-3.2-1B: 16 x 2048) rebuilt from a raw trace: ``r₀ = boundary_in(0)``,
     ``r_l = r_{l-1} + attn_proj_out_l + mlp_proj_out_l`` (the decoded FD space).
   - :func:`pairwise_diversity` — mean pairwise L2 between K samples per position.
   - :func:`nn_distance` — nearest-neighbour L2 distance to a reference set (chunked).
@@ -61,8 +61,10 @@ def kid(x: Tensor, y: Tensor, *, subset_size: int = 1000, n_subsets: int = 50, s
     return {"mean": float(v.mean()), "std": float(v.std()) if len(vals) > 1 else 0.0}
 
 
-def residual_stream(traces: Tensor, n_layers: int = 12) -> Tensor:
-    """Raw traces ``[N, 12, D_CHUNK]`` → per-block residual output ``[N, 12, 768]``."""
+def residual_stream(traces: Tensor, n_layers: int | None = None) -> Tensor:
+    """Raw traces ``[N, n_layers, D_CHUNK]`` → per-block residual output ``[N, n_layers, d_model]``
+    (``n_layers`` defaults to the trace's block count; ``d_model`` is the ``boundary_in`` slot width)."""
+    n_layers = traces.shape[1] if n_layers is None else n_layers
     def slot(name):
         s0, s1 = SLOT_OFFSETS[name]
         return traces[..., s0:s1].float()

@@ -21,6 +21,11 @@ the *condition source* row's μ than to their own. (An absolute cosine bar is
 not used: when positions' μ are similar — e.g. a weak VAE — cos(μ_i, μ_j) is
 already high; ``cos_baseline`` = cos(μ_i, μ_source(i)) is reported.)
 
+Family-aware (GPT-2 default; ``SPECDEC_FAMILY=llama32_1b`` for Llama-3.2-1B: 16 blocks, 2048-d residual
+stream, 128k vocab; the frozen LM comes from :func:`specdec_af.evaluate.load_frozen_lm`). The ``gpt2=``
+keyword of the entry points is the frozen LM of either family (kept for compatibility; ``lm=`` is an alias).
+``--wandb-project`` additionally logs the summary to W&B group ``eval`` as its own run.
+
 Usage::
 
     python -m specdec_af.ldm.evaluate_ldm overfit --checkpoint .../ldm/rev8_overfit/checkpoints/final.pt
@@ -40,10 +45,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from specdec_af.analysis.consistency import GPT2Weights, summarize_consistency, trace_consistency
+from specdec_af.analysis.consistency import load_consistency_weights, summarize_consistency, trace_consistency
 from specdec_af.analysis.stats import bootstrap_ci
 from specdec_af.data.dataset import list_shards
-from specdec_af.evaluate import _downstream_metrics, decode_traces, to_raw
+from specdec_af.evaluate import _downstream_metrics, decode_traces, load_frozen_lm, to_raw
 from specdec_af.ldm.data import ConditionConfig, ConditionSampler, LatentTable, batch_generator
 from specdec_af.ldm.metrics import (
     frechet_distance,
@@ -55,6 +60,7 @@ from specdec_af.ldm.metrics import (
 )
 from specdec_af.ldm.train_ldm import load_ldm_checkpoint
 from specdec_af.models.chunk_index import SLOT_OFFSETS, TERMINAL_BLOCK
+from specdec_af.models.family import SPEC, assert_family
 from specdec_af.training.checkpoint import load_vae_checkpoint
 from specdec_af.utils.config import pick_device
 
@@ -77,13 +83,13 @@ def cached_chunks(table: LatentTable, rows: np.ndarray, index=slice(None)) -> to
 
 
 def teacher_terminal(table: LatentTable, rows: np.ndarray) -> torch.Tensor:
-    """Real cached block-11 ``boundary_out`` ``[n, 768]`` for export ``rows``."""
+    """Real cached terminal-block ``boundary_out`` ``[n, d_model]`` for export ``rows``."""
     s0, s1 = SLOT_OFFSETS["boundary_out"]
     return cached_chunks(table, rows, (TERMINAL_BLOCK, slice(s0, s1)))
 
 
 def _latent_metrics(z: torch.Tensor, mu: torch.Tensor) -> dict:
-    cos = F.cosine_similarity(z, mu, dim=-1).mean(0)  # [12]
+    cos = F.cosine_similarity(z, mu, dim=-1).mean(0)  # [n_layers]
     return {"cos_block": cos.tolist(), "cos_min": float(cos.min()), "mse": float((z - mu).pow(2).mean())}
 
 
@@ -107,7 +113,8 @@ def _loss_drop(run_dir: Path) -> float | None:
 @torch.no_grad()
 def overfit_eval(checkpoint: Path | str, *, device, steps: int = 50, cfg_w: float = 1.0,
                  max_rows: int | None = None, batch: int = 256, seed: int = 0, gpt2=None,
-                 cache_dir: Path | str | None = None) -> dict:
+                 cache_dir: Path | str | None = None, lm=None) -> dict:
+    gpt2 = lm if lm is not None else gpt2
     ck = load_ldm_checkpoint(checkpoint, device=device)
     cfg, ldm = ck["config"], ck["ldm"]
     raw_state = ck["raw"]
@@ -120,8 +127,7 @@ def overfit_eval(checkpoint: Path | str, *, device, steps: int = 50, cfg_w: floa
     loaded = load_vae_checkpoint(cfg.vae_checkpoint, device=device)
     vae, chunk_norm, mode = loaded["vae"], loaded["chunk_norm"], loaded["mode"]
     if gpt2 is None:
-        from specdec_af.data.stream import load_frozen_gpt2
-        gpt2 = load_frozen_gpt2("openai-community/gpt2", device)
+        gpt2 = load_frozen_lm(None, device)
     lm_head = gpt2.lm_head
 
     parts: dict[str, list] = {}
@@ -205,7 +211,7 @@ class SuiteConfig:
     loss_gap_positions: int = 2048
     kid_subset: int = 1000
     kid_subsets: int = 50
-    joint_max_dim: int = 4096        # joint FD/KID only when 12·d fits (latents up to d=341; not decoded resid)
+    joint_max_dim: int = 8192 if SPEC.name == "llama32_1b" else 4096   # joint FD/KID only when n_layers·d fits (Llama: 16·512 = 8192; not decoded resid)
 
 
 def eval_conditions(W: int) -> list[tuple[str, dict]]:
@@ -295,7 +301,7 @@ def true_text_summary(acc: _Acc, *, seed: int = 0) -> dict:
 
 
 def _vs_teacher(c: dict, teacher: dict) -> dict:
-    """Δppl and ppl ratio against GPT-2 on the same positions."""
+    """Δppl and ppl ratio against the frozen LM (the teacher) on the same positions."""
     return {"dppl": c["ppl"] - teacher["ppl"], "ppl_ratio": c["ppl"] / teacher["ppl"],
             "dnll": c["nll"] - teacher["nll"]}
 
@@ -306,13 +312,13 @@ def _cons_summary(parts: list[dict]) -> dict:
 
 
 def _dist(x: torch.Tensor, ref: torch.Tensor, sc: SuiteConfig, device) -> dict:
-    """FD + KID per block (``[N, 12, d]``) and joint (flattened)."""
+    """FD + KID per block (``[N, n_layers, d]``) and joint (flattened)."""
     x, ref = x.to(device), ref.to(device)
     blk = [(frechet_distance(x[:, b], ref[:, b]),
             kid(x[:, b], ref[:, b], subset_size=sc.kid_subset, n_subsets=sc.kid_subsets, seed=sc.seed)["mean"])
            for b in range(x.shape[1])]
     out = {"fd_block": [a for a, _ in blk], "kid_block": [b for _, b in blk]}
-    if x.shape[1] * x.shape[2] <= sc.joint_max_dim:  # latent joint (12·d); decoded joint would be 9,216-d
+    if x.shape[1] * x.shape[2] <= sc.joint_max_dim:  # latent joint (n_layers·d); decoded joint would be n_layers·d_model-d
         out["fd_joint"] = frechet_distance(x, ref)
         out["kid_joint"] = kid(x, ref, subset_size=sc.kid_subset, n_subsets=sc.kid_subsets, seed=sc.seed)
     return out
@@ -353,7 +359,7 @@ def score_conditions(ldm, dit, table: LatentTable, sampler: ConditionSampler, de
 
 @torch.no_grad()
 def evaluate_suite(checkpoint: Path | str, *, device, sc: SuiteConfig | None = None, gpt2=None,
-                   cache_dir: Path | str | None = None, latents_dir: Path | str | None = None) -> dict:
+                   cache_dir: Path | str | None = None, latents_dir: Path | str | None = None, lm=None) -> dict:
     """Stage-5 suite on the fixed eval set (plan §6). Samples share noise across conditions (paired).
 
     Per condition: latent per-block MSE / cosine vs μ_true; decoded teacher top-1 / top-5 / KL vs the
@@ -365,6 +371,7 @@ def evaluate_suite(checkpoint: Path | str, *, device, sc: SuiteConfig | None = N
     memorization (NN distance of null samples to train μ vs val μ to train μ; train–val loss gap).
     """
     sc = sc or SuiteConfig()
+    gpt2 = lm if lm is not None else gpt2
     ck = load_ldm_checkpoint(checkpoint, device=device)
     cfg, ldm = ck["config"], ck["ldm"]
     dit = ck["ema"] if sc.weights == "ema" else ldm.dit
@@ -382,10 +389,9 @@ def evaluate_suite(checkpoint: Path | str, *, device, sc: SuiteConfig | None = N
 
     loaded = load_vae_checkpoint(cfg.vae_checkpoint, device=device)
     if gpt2 is None:
-        from specdec_af.data.stream import load_frozen_gpt2
-        gpt2 = load_frozen_gpt2("openai-community/gpt2", device)
+        gpt2 = load_frozen_lm(None, device)
     dec = _Decoded(loaded["vae"], loaded["chunk_norm"], loaded["mode"], gpt2.lm_head,
-                   GPT2Weights.from_model(gpt2, device=device))
+                   load_consistency_weights(gpt2, device=device))
 
     accs, floor, real_acc, ref = score_conditions(ldm, dit, table, sampler, dec, rows, conds, sc, device)
 
@@ -432,7 +438,7 @@ def evaluate_suite(checkpoint: Path | str, *, device, sc: SuiteConfig | None = N
                        acceptance=bootstrap_ci(a.cat("acceptance"), seed=sc.seed))
         res["conditions"][name] = c
         print(f"  {name:<9} true_top1={c['true_top1']:.4f}  ppl={c['ppl']:.2f}  top1={top1:.4f} (gap {c['gap_top1']:+.4f})  kl={kl:.4f}  "
-              f"kid_joint={c['dist_z']['kid_joint']['mean']:.4g}  cons_cross={c['consistency_cross_median']:.4g}", flush=True)
+              f"kid_joint={c['dist_z'].get('kid_joint', {}).get('mean', float('nan')):.4g}  cons_cross={c['consistency_cross_median']:.4g}", flush=True)
 
     res["diversity"] = _diversity(ldm, dit, table, sampler, dec, rows[:sc.diversity_positions], conds, sc, device)
     res["conditioning"] = {
@@ -600,6 +606,28 @@ def log_suite_wandb(res: dict, run_dir: Path, out_dir: Path, *, project: str | N
                               "mcurve_true": ([r[0] for r in curve], [r[1] for r in curve], "condition", "true_top1")})
 
 
+def _joint(d: dict, key: str) -> float:
+    """Joint FD / KID mean of a ``_dist`` result; NaN when it was skipped (n_layers·d > ``joint_max_dim``)."""
+    v = d.get(key)
+    return float("nan") if v is None else float(v["mean"] if isinstance(v, dict) else v)
+
+
+def log_suite_eval_group(res: dict, out_dir: Path, project: str | None, *, kind: str = "ldm") -> str | None:
+    """The suite's headline scalars + condition table as its own run in W&B group ``eval``."""
+    from specdec_af.analysis.eval_results import log_eval_wandb
+    cols, rows = suite_table(res)
+    keep = ("top1", "top5", "kl", "gap_top1", "gap_kl", "acceptance", "true_top1", "nll", "ppl", "dppl", "ppl_ratio")
+    scalars = {"floor": {k: v for k, v in res["floor"].items() if isinstance(v, (int, float))},
+               "teacher": {k: v for k, v in res.get("teacher", {}).items() if isinstance(v, (int, float))},
+               "conditioning": res["conditioning"]["shuffled_minus_full"],
+               "memorization": {k: v for k, v in res["memorization"].items() if isinstance(v, (int, float))},
+               "conditions": {c: {k: m[k] for k in keep if k in m} for c, m in res["conditions"].items()}}
+    return log_eval_wandb(project, f"ldm_eval/{Path(res['checkpoint']).parent.parent.name}/{kind}", scalars,
+                          out_dir=out_dir, tables={"conditions": (cols, rows)}, job_type="ldm_eval",
+                          config={"checkpoint": res["checkpoint"], "step": res["step"], "family": SPEC.name,
+                                  "n_positions": res["n_positions"], "suite": res["suite"]})
+
+
 def write_suite_report(res: dict, out_dir: Path) -> None:
     import matplotlib
     matplotlib.use("Agg")
@@ -615,17 +643,17 @@ def write_suite_report(res: dict, out_dir: Path) -> None:
              f"cons_cross={fl['consistency']['cross_median']:.4g}  (real/fp16 floor {fl['real_consistency']['cross_median']:.3g})",
              "true text (next token): " + "  ".join(
                  f"{k} acc={v['true_top1']:.4f} ppl={v['ppl']:.2f}" for k, v in
-                 [("GPT-2", res["teacher"]), ("floor", fl)] + [(n, c) for n, c in conds.items() if n in ("m0", "mfull")]),
+                 [(SPEC.hf_name.split("/")[-1], res["teacher"]), ("floor", fl)] + [(n, c) for n, c in conds.items() if n in ("m0", "mfull")]),
              "", f"{'condition':<10} {'top1':>7} {'gap':>8} {'kl':>7} {'gap_kl':>8} {'lat_cos':>8} "
              f"{'kid_z':>9} {'fd_z':>9} {'kid_res':>9} {'cons_x':>8}"]
     for name, c in conds.items():
         lines.append(f"{name:<10} {c['top1']:>7.4f} {c['gap_top1']:>+8.4f} {c['kl']:>7.4f} {c['gap_kl']:>+8.4f} "
-                     f"{np.mean(c['latent_cos_block']):>8.4f} {c['dist_z']['kid_joint']['mean']:>9.4g} "
-                     f"{c['dist_z']['fd_joint']:>9.4g} {np.mean(c['dist_resid']['kid_block']):>9.4g} "
+                     f"{np.mean(c['latent_cos_block']):>8.4f} {_joint(c['dist_z'], 'kid_joint'):>9.4g} "
+                     f"{_joint(c['dist_z'], 'fd_joint'):>9.4g} {np.mean(c['dist_resid']['kid_block']):>9.4g} "
                      f"{c['consistency_cross_median']:>8.4g}")
     df = res["dist_floors"]
-    lines += ["", f"z floors: data kid_joint={df['z_data']['kid_joint']['mean']:.4g} fd_joint={df['z_data']['fd_joint']:.4g}   "
-              f"prior kid_joint={df['z_prior']['kid_joint']['mean']:.4g} fd_joint={df['z_prior']['fd_joint']:.4g}   "
+    lines += ["", f"z floors: data kid_joint={_joint(df['z_data'], 'kid_joint'):.4g} fd_joint={_joint(df['z_data'], 'fd_joint'):.4g}   "
+              f"prior kid_joint={_joint(df['z_prior'], 'kid_joint'):.4g} fd_joint={_joint(df['z_prior'], 'fd_joint'):.4g}   "
               f"decoded VAE floor kid_res={np.mean(df['resid_vae']['kid_block']):.4g}",
               "", "diversity: " + "  ".join(f"{k}: dist={v['latent_dist']:.3f} agree={v['top1_agreement']:.3f}"
                                              for k, v in res["diversity"].items()),
@@ -637,7 +665,7 @@ def write_suite_report(res: dict, out_dir: Path) -> None:
     (out_dir / "summary.txt").write_text("\n".join(lines) + "\n")
 
     names = list(conds)
-    blocks = np.arange(12)
+    blocks = np.arange(len(next(iter(conds.values()))["gap_recon_cos_block"]))
     fig, ax = plt.subplots(figsize=(7, 4))
     for n in names:
         ax.plot(blocks, conds[n]["gap_recon_cos_block"], marker="o", label=n)
@@ -648,10 +676,10 @@ def write_suite_report(res: dict, out_dir: Path) -> None:
 
     fig, axs = plt.subplots(1, 2, figsize=(10, 4))
     for ax, key, lab in ((axs[0], "kid", "KID (joint z)"), (axs[1], "fd", "FD (joint z)")):
-        vals = [conds[n]["dist_z"]["kid_joint"]["mean"] if key == "kid" else conds[n]["dist_z"]["fd_joint"] for n in names]
+        vals = [_joint(conds[n]["dist_z"], "kid_joint" if key == "kid" else "fd_joint") for n in names]
         ax.bar(names, vals, color="tab:blue")
         for fname, col in (("z_data", "tab:green"), ("z_prior", "tab:red")):
-            f = df[fname]["kid_joint"]["mean"] if key == "kid" else df[fname]["fd_joint"]
+            f = _joint(df[fname], "kid_joint" if key == "kid" else "fd_joint")
             ax.axhline(f, color=col, ls="--", label=fname)
         ax.set(title=lab); ax.tick_params(axis="x", rotation=45); ax.set_yscale("symlog", linthresh=1e-3); ax.legend(fontsize=7)
     fig.tight_layout(); fig.savefig(out_dir / "dist_by_condition.png", dpi=120); plt.close(fig)
@@ -695,7 +723,7 @@ def compare_runs(paths: list[Path]) -> str:
         cells = []
         for _, r in res:
             m = r["conditions"].get(c)
-            cells.append(f"{m['top1']:.3f}({m['gap_top1']:+.3f})|{m['kl']:.2f}|{m['dist_z']['kid_joint']['mean']:.3g}"
+            cells.append(f"{m['top1']:.3f}({m['gap_top1']:+.3f})|{m['kl']:.2f}|{_joint(m['dist_z'], 'kid_joint'):.3g}"
                          if m else "—")
         lines.append(f"{c:<10} " + " ".join(f"{x:>24}" for x in cells))
     lines.append(f"{'nn_ratio':<10} " + " ".join(f"{r['memorization']['nn_ratio']:>24.3f}" for _, r in res))
@@ -728,7 +756,8 @@ def main() -> int:
     su.add_argument("--cache-dir", default=None, help="the cache that export was made from")
     su.add_argument("--tag", default=None, help="suffix for the out dir and W&B prefix post/ldm_<tag>, e.g. ood")
     su.add_argument("--wandb-project", default=None,
-                    help="scale-1: send post/ldm/* to the training run (default: $WANDB_PROJECT; 'none' = off)")
+                    help="scale-1: send post/ldm/* to the training run (default: $WANDB_PROJECT; 'none' = off); "
+                         "when given, the summary also goes to W&B group 'eval' as its own run")
     su.add_argument("--cpu", action="store_true")
     cp = sub.add_parser("compare")
     cp.add_argument("paths", nargs="+")
@@ -753,6 +782,7 @@ def main() -> int:
         url = log_suite_wandb(res, Path(args.checkpoint).parent.parent, out, project=args.wandb_project, kind=kind)
         if url:
             print(f"wandb: post/{kind}/* → {url}", flush=True)
+        log_suite_eval_group(res, out, args.wandb_project, kind=kind)
         return 0
     res = overfit_eval(args.checkpoint, device=device, steps=args.steps, cfg_w=args.cfg_w, max_rows=args.max_rows)
     _print_overfit(res)
