@@ -1,6 +1,6 @@
 """Datasets over the rev-7 cache v2 (see :mod:`specdec_af.data.collect_v2`).
 
-The cache stores whole traces ``chunks.npy: fp16 [N_pos, 12, 9984]`` per
+The cache stores whole traces ``chunks.npy: fp16 [N_pos, 12, 9984]`` (Llama: bf16 bits as uint16, ``[N_pos, 16, 31744]``) per
 shard. Training operates on per-chunk items ``(position, block)``; each yields
 the raw chunk + its ``block_id`` (the unconditional VAE needs nothing else).
 
@@ -17,7 +17,7 @@ the raw chunk + its ``block_id`` (the unconditional VAE needs nothing else).
     the page cache rather than owning disjoint shards — this is what makes
     resume exact.)
   - :class:`PositionSet` — map-style view of the first ``max_positions``
-    positions of some shards (position-major, so items ``12p .. 12p+11`` are
+    positions of some shards (position-major, so items ``Jp .. Jp+J-1`` are
     one full trace). Used for the fixed val set and eval subsets.
   - :func:`make_trace_split` — train/val by shard. Val shards are pinned in
     ``split.json`` at first collection (Stage-B shards go to train), falling
@@ -33,6 +33,23 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import Dataset, IterableDataset, get_worker_info
+
+from specdec_af.models.chunk_index import N_LAYERS_DEFAULT
+
+
+def chunks_to_float32(a: np.ndarray) -> np.ndarray:
+    """Cache ``chunks`` rows → float32. fp16 caches (GPT-2) convert directly; Llama caches store
+    bfloat16 as its raw bits in a ``uint16`` array (numpy has no bf16), widened here by a 16-bit shift."""
+    a = np.asarray(a)
+    if a.dtype == np.uint16:
+        return (a.astype(np.uint32) << 16).view(np.float32)
+    return a.astype(np.float32, copy=False)
+
+
+def float32_to_bf16_bits(x: np.ndarray) -> np.ndarray:
+    """float32 → bf16 raw bits (``uint16``), round-to-nearest-even; inverse of :func:`chunks_to_float32`."""
+    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
 
 
 def list_shards(cache_dir: Path | str) -> list[Path]:
@@ -77,7 +94,7 @@ class TraceShardDataset(IterableDataset):
       - ``pos_uid``   : ``[B]`` long — ``shard_idx * 1_000_000 + row`` (testing / provenance)
     """
 
-    J = 12
+    J = N_LAYERS_DEFAULT  # blocks per position (12 GPT-2, 16 Llama-3.2-1B)
 
     def __init__(
         self,
@@ -134,7 +151,7 @@ class TraceShardDataset(IterableDataset):
         out = np.empty((items.shape[0], d_chunk), dtype=np.float32)
         for s in np.unique(items[:, 0]):
             sel = np.nonzero(items[:, 0] == s)[0]
-            out[sel] = self._maps[self.shards[s]][items[sel, 1], items[sel, 2]]
+            out[sel] = chunks_to_float32(self._maps[self.shards[s]][items[sel, 1], items[sel, 2]])
         uids = np.array([_shard_uid(self.shards[s]) for s in items[:, 0]], dtype=np.int64)
         return {
             "chunk_raw": torch.from_numpy(out),
@@ -161,12 +178,12 @@ class TraceShardDataset(IterableDataset):
 
 class PositionSet(Dataset):
     """First ``max_positions`` positions of ``shards`` (in shard order), as
-    per-chunk items ``idx → (position idx // 12, block idx % 12)``.
+    per-chunk items ``idx → (position idx // J, block idx % J)``.
 
-    ``trace(i0, i1)`` returns full traces ``[i1 - i0, 12, D]`` for eval.
+    ``trace(i0, i1)`` returns full traces ``[i1 - i0, J, D]`` for eval.
     """
 
-    J = 12
+    J = N_LAYERS_DEFAULT  # blocks per position (12 GPT-2, 16 Llama-3.2-1B)
 
     def __init__(self, shards: list[Path], *, max_positions: int | None = None) -> None:
         self.shards = [Path(s) for s in shards]
@@ -187,13 +204,13 @@ class PositionSet(Dataset):
     def __getitem__(self, idx: int) -> dict:
         p, block = divmod(int(idx), self.J)
         si, r = self.index[p]
-        chunk = np.asarray(self._maps[self.shards[si]][r, block], dtype=np.float32)
+        chunk = chunks_to_float32(self._maps[self.shards[si]][r, block])
         return {"chunk_raw": torch.from_numpy(chunk), "block_id": torch.tensor(block, dtype=torch.long)}
 
     def trace(self, start: int, end: int) -> torch.Tensor:
-        """Full traces ``[n, 12, D]`` float32 for positions ``[start, end)``."""
+        """Full traces ``[n, J, D]`` float32 for positions ``[start, end)``."""
         idx = self.index[start:end]
-        out = [np.asarray(self._maps[self.shards[si]][r], dtype=np.float32) for si, r in idx]
+        out = [chunks_to_float32(self._maps[self.shards[si]][r]) for si, r in idx]
         return torch.from_numpy(np.stack(out)) if out else torch.empty(0)
 
     def meta(self, start: int, end: int) -> tuple[torch.Tensor, torch.Tensor]:

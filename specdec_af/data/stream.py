@@ -1,4 +1,4 @@
-"""Streaming producer-consumer data path (rev-8): GPT-2 traces generated on the fly.
+"""Streaming producer-consumer data path (rev-8): frozen-LM (GPT-2 / Llama-3.2-1B) traces generated on the fly.
 
 Replaces reading training traces from the on-disk cache v2 (112 GiB for 500k
 positions) with GPT-2 forwards on the training GPU, so the VAE and the latent
@@ -32,14 +32,29 @@ buffer checkpoints: **the shuffle buffer is a pure function of a cursor.**
         ``(position, block)`` pairs shuffled by ``rng([seed, 1, c])``; yields
         the same batch dict as the shard dataset.
       * :class:`StreamingLatentBatches` (LDM): buffer = ``chunks_per_buffer``
-        chunks encoded by a frozen VAE; items are positions (all 12 blocks)
+        chunks encoded by a frozen VAE; items are positions (all blocks)
         shuffled by ``rng([seed, 2, b])``; yields ``mu``, ``logvar`` and the
         provenance the conditioning sampler needs (``seq_tokens``, ``pos``,
         ``seq_id``).
 
 Resume regenerates the cursor's buffer and skips the consumed batches — exact
-on CPU, exact up to GPU kernel nondeterminism on CUDA. Multi-GPU (later): rank
-``r`` of ``w`` takes chunks ``c ≡ r (mod w)``.
+on CPU, exact up to GPU kernel nondeterminism on CUDA.
+
+Multi-GPU (DDP): rank ``r`` of ``w`` takes the global chunks ``c ≡ r (mod w)``; each rank runs its
+own producer. The plan is a pure function of ``(seed, pass)`` and identical on every rank, so
+the union over ranks of the chunks consumed is exactly the ``world = 1`` stream, and ranks are
+disjoint. A rank's "epoch" ``e`` (the training loop's ``(epoch, batch_in_epoch)`` cursor, the
+same on every rank since all ranks step in lockstep) is global chunk ``c = e * w + r``; after
+``e`` epochs the global chunk frontier is ``e * w``. ``batch_size`` is **per rank**. The cursor
+is only meaningful for the world size it was written with (``world = 1`` is bit-identical to the
+pre-DDP code; resuming under another world re-maps epochs to different chunks, so the trainer
+must refuse it). ``c`` is global, so a rank's chunk stream may cross a pass boundary mid-way;
+only a pass's last partial chunk is dropped.
+
+Llama windows: with ``bos_id`` set, window = ``[BOS] + 255`` corpus tokens (see
+:class:`TokenSequences`) and sampled positions come from ``[p_min, seq_len - 1]`` minus
+positions whose token is BOS (``collect_v2.sample_positions``). Traces are stored in
+``trace_dtype`` (``bf16`` for Llama; fp16 would overflow on massive activations).
 
 CLI::
 
@@ -61,8 +76,10 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from specdec_af.data.collect_v2 import gather_chunks, sample_positions
+from specdec_af.data.collect_v2 import gather_chunks, model_n_layers, sample_positions
 from specdec_af.data.dataset import read_split
+from specdec_af.models.chunk_index import N_LAYERS_DEFAULT
+from specdec_af.models.family import SPEC
 from specdec_af.models.hooks import register_hooks
 from specdec_af.utils.precision import autocast
 
@@ -120,13 +137,20 @@ def _meta_path(tokens_path: Path) -> Path:
 
 
 class TokenSequences:
-    """Memory-mapped ``tokens.npy`` viewed as packed ``seq_len``-token sequences."""
+    """Memory-mapped ``tokens.npy`` viewed as ``seq_len``-token windows.
 
-    def __init__(self, tokens_path: Path | str, seq_len: int) -> None:
+    ``bos_id=None``: sequence ``i`` is ``tokens[i*seq_len:(i+1)*seq_len]`` (GPT-2). With a BOS id, the
+    window is ``[BOS] + tokens[i*(seq_len-1):(i+1)*(seq_len-1)]`` (Llama: the model always sees BOS first,
+    its attention sink). Default ``"auto"``: ``window_bos_id`` from ``<stem>_meta.json`` (absent = None).
+    """
+
+    def __init__(self, tokens_path: Path | str, seq_len: int, bos_id: int | None | str = "auto") -> None:
         self.path = Path(tokens_path)
         self.seq_len = int(seq_len)
+        self.bos_id = token_meta(self.path).get("window_bos_id") if isinstance(bos_id, str) else bos_id
+        self.stride = self.seq_len - 1 if self.bos_id is not None else self.seq_len
         self.tokens = np.load(self.path, mmap_mode="r")
-        self.n_seq = int(self.tokens.shape[0] // self.seq_len)
+        self.n_seq = int(self.tokens.shape[0] // self.stride)
 
     def __len__(self) -> int:
         return self.n_seq
@@ -136,8 +160,11 @@ class TokenSequences:
         ids = np.asarray(ids, dtype=np.int64)
         if ids.size and (ids.min() < 0 or ids.max() >= self.n_seq):
             raise IndexError(f"sequence id out of range [0, {self.n_seq})")
-        rows = ids[:, None] * self.seq_len + np.arange(self.seq_len)
-        return np.asarray(self.tokens[rows.reshape(-1)], dtype=np.int64).reshape(len(ids), self.seq_len)
+        rows = ids[:, None] * self.stride + np.arange(self.stride)
+        body = np.asarray(self.tokens[rows.reshape(-1)], dtype=np.int64).reshape(len(ids), self.stride)
+        if self.bos_id is None:
+            return body
+        return np.concatenate([np.full((len(ids), 1), self.bos_id, dtype=np.int64), body], axis=1)
 
 
 def token_meta(tokens_path: Path | str) -> dict:
@@ -165,10 +192,17 @@ class SequencePlan:
 
     rev-8 ``include``: optional bool mask ``[n_seq]`` applied on top of
     ``exclude`` (the LDM's disjoint-halves split, D15: even / odd ids).
+
+    DDP: ``rank`` / ``world`` only affect :meth:`global_chunk` / :meth:`rank_chunk` (rank ``r`` of ``w``
+    owns the global chunks ``c ≡ r (mod w)``); :meth:`chunk` stays a function of the global index.
     """
 
     def __init__(self, n_seq: int, *, seqs_per_chunk: int, seed: int,
-                 exclude: Iterable[tuple[int, int]] = (), include: np.ndarray | None = None) -> None:
+                 exclude: Iterable[tuple[int, int]] = (), include: np.ndarray | None = None,
+                 rank: int = 0, world: int = 1) -> None:
+        if not 0 <= int(rank) < int(world):
+            raise ValueError(f"rank={rank} must be in [0, world={world})")
+        self.rank, self.world = int(rank), int(world)
         keep = np.ones(int(n_seq), dtype=bool)
         self.exclude = [(int(lo), int(hi)) for lo, hi in exclude]
         for lo, hi in self.exclude:
@@ -186,6 +220,14 @@ class SequencePlan:
             raise ValueError(f"{len(self.train_ids)} train sequences < seqs_per_chunk={self.seqs_per_chunk}")
         self._perm: tuple[int, np.ndarray] | None = None
 
+    def global_chunk(self, e: int, rank: int | None = None, world: int | None = None) -> int:
+        """Global chunk index of this rank's ``e``-th chunk (``e * world + rank``)."""
+        return int(e) * (self.world if world is None else int(world)) + (self.rank if rank is None else int(rank))
+
+    def rank_chunk(self, e: int) -> tuple[int, np.ndarray]:
+        """``chunk(global_chunk(e))``: this rank's ``e``-th ``(pass, seq_ids)``."""
+        return self.chunk(self.global_chunk(e))
+
     def chunk(self, c: int) -> tuple[int, np.ndarray]:
         """``(pass, seq_ids [seqs_per_chunk])`` for global chunk ``c``."""
         p, k = divmod(int(c), self.chunks_per_pass)
@@ -195,15 +237,47 @@ class SequencePlan:
         return p, self.train_ids[self._perm[1][k * K:(k + 1) * K]]
 
 
+_TRACE_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+
+
+def producer_mem_gib(*, seqs_per_chunk: int, n_pos: int, micro_bs: int, trace_dtype: str = "bf16",
+                     d_chunk: int | None = None, n_layers: int | None = None) -> dict:
+    """Rough GPU memory of one producer chunk (GiB): the stored ``traces`` buffer
+    (``seqs_per_chunk * n_pos * n_layers * d_chunk`` elements), the per-micro-batch transient (hook buffers +
+    the packed copy, ~``2 * micro_bs * n_pos`` positions) and the in-forward activations (the full
+    ``[B, 256, 8192]`` gate / up / product tensors live only inside the forward). Llama, ``seqs_per_chunk=256``,
+    ``n_pos=64``, bf16: ~16 GiB traces + ~4 GiB transient at ``micro_bs=32`` (B200: 178 GiB)."""
+    from specdec_af.models.chunk_index import D_CHUNK
+    d_chunk, n_layers = d_chunk or D_CHUNK, n_layers or N_LAYERS_DEFAULT
+    el = torch.empty((), dtype=_TRACE_DTYPES[trace_dtype]).element_size()
+    per_pos = n_layers * d_chunk * el
+    return {"traces_gib": seqs_per_chunk * n_pos * per_pos / 2**30,
+            "transient_gib": 2 * micro_bs * n_pos * per_pos / 2**30,
+            "fwd_act_gib": 3 * micro_bs * 256 * 8192 * el / 2**30}
+
+
 class TraceProducer:
-    """GPT-2 forwards → packed traces for a chunk of the plan (owns the hooks)."""
+    """Frozen-LM forwards → packed traces for a chunk of the plan (owns the hooks).
+
+    ``trace_dtype`` ``"fp16"`` | ``"bf16"`` | ``"fp32"`` is the storage dtype of the returned traces;
+    default (None) keeps the legacy ``round_fp16`` flag (True -> fp16, False -> fp32). Llama uses bf16
+    (fp16 overflows on massive activations). ``gpt2_precision`` (name kept) is the autocast mode of the
+    forward; for Llama prefer loading the teacher in bf16 (:func:`load_frozen_llama`) and leaving it ``fp32``.
+    ``bos_id`` (default: the token array's) excludes BOS positions from position sampling. ``micro_bs``
+    bounds the forward memory (see :func:`producer_mem_gib`)."""
 
     def __init__(self, model, seqs: TokenSequences, plan: SequencePlan, *, n_pos: int, p_min: int,
                  seed: int, micro_bs: int = 32, round_fp16: bool = True, gpt2_precision: str = "fp32",
-                 device: torch.device | str = "cpu") -> None:
+                 device: torch.device | str = "cpu", trace_dtype: str | None = None,
+                 bos_id: int | None | str = "auto") -> None:
         self.model, self.seqs, self.plan = model, seqs, plan
         self.n_pos, self.p_min, self.seed = int(n_pos), int(p_min), int(seed)
         self.micro_bs, self.round_fp16 = int(micro_bs), bool(round_fp16)
+        self.trace_dtype = trace_dtype or ("fp16" if round_fp16 else "fp32")
+        if self.trace_dtype not in _TRACE_DTYPES:
+            raise ValueError(f"trace_dtype={self.trace_dtype!r}; expected one of {sorted(_TRACE_DTYPES)}")
+        self.bos_id = getattr(seqs, "bos_id", None) if isinstance(bos_id, str) else bos_id
+        self.n_layers = model_n_layers(model)
         self.gpt2_precision = gpt2_precision  # scale-1: "bf16" changes trace numerics; parity-check first
         self.device = torch.device(device)
         self.positions_per_chunk = plan.seqs_per_chunk * self.n_pos
@@ -217,25 +291,25 @@ class TraceProducer:
 
     @torch.no_grad()
     def traces_for(self, tokens: np.ndarray, positions: np.ndarray) -> Tensor:
-        """``tokens [n, seq_len]``, ``positions [n, n_pos]`` → traces ``[n * n_pos, 12, D]`` on device."""
+        """``tokens [n, seq_len]``, ``positions [n, n_pos]`` → traces ``[n * n_pos, n_layers, D]`` (``trace_dtype``) on device."""
         out = []
         for s in range(0, tokens.shape[0], self.micro_bs):
             ids = torch.from_numpy(tokens[s:s + self.micro_bs]).to(self.device)
             pos = torch.from_numpy(positions[s:s + self.micro_bs].astype(np.int64)).to(self.device)
             with autocast(self.gpt2_precision, self.device):
                 ch = gather_chunks(self.model, self._buffer, ids, pos, gather=self._gather)
-            out.append(ch.to(torch.float16) if self.round_fp16 else ch.float())
+            out.append(ch.to(_TRACE_DTYPES[self.trace_dtype]))
         return torch.cat(out)
 
     def make_chunk(self, c: int) -> dict:
-        """Chunk ``c``: ``traces [P, 12, D]`` (P = K·n_pos, position-major in plan order),
+        """Global chunk ``c``: ``traces [P, n_layers, D]`` (P = K·n_pos, position-major in plan order),
         ``tokens [K, seq_len]``, per-position ``row`` (into tokens), ``seq_id``, ``pos``."""
         p, seq_ids = self.plan.chunk(c)
         tokens = self.seqs.seqs(seq_ids)
         positions = np.stack([
             sample_positions(int(i), seq_len=self.seqs.seq_len, n_pos=self.n_pos, p_min=self.p_min,
-                             seed=self.seed, stream=STREAM_POS_BASE + p)
-            for i in seq_ids
+                             seed=self.seed, stream=STREAM_POS_BASE + p, tokens=tokens[r], bos_id=self.bos_id)
+            for r, i in enumerate(seq_ids)
         ])
         return {
             "chunk": int(c), "pass": p,
@@ -250,6 +324,13 @@ class TraceProducer:
 # ----------------------------------------------------------------------
 # Consumers
 # ----------------------------------------------------------------------
+
+def _rank_world(plan: SequencePlan, rank: int | None, world: int | None) -> tuple[int, int]:
+    r, w = (plan.rank if rank is None else int(rank)), (plan.world if world is None else int(world))
+    if not 0 <= r < w:
+        raise ValueError(f"rank={r} must be in [0, world={w})")
+    return r, w
+
 
 class _Buffered:
     """Shared ``set_epoch`` / ``__len__`` / one-buffer cache (epoch = buffer index)."""
@@ -285,20 +366,23 @@ class StreamingTraceBatches(_Buffered):
     long (``seq_id * 1024 + pos``), all on the producer's device.
     """
 
-    J = 12
-
-    def __init__(self, producer: TraceProducer, *, batch_size: int, seed: int) -> None:
+    def __init__(self, producer: TraceProducer, *, batch_size: int, seed: int,
+                 rank: int | None = None, world: int | None = None) -> None:
         super().__init__()
         self.producer = producer
-        self.batch_size = int(batch_size)
+        self.rank, self.world = _rank_world(producer.plan, rank, world)
+        self.J = producer.n_layers  # blocks per position
+        self.batch_size = int(batch_size)  # per rank
         self.seed = int(seed)
         self.n_items = producer.positions_per_chunk * self.J
         if self.n_items % self.batch_size:
-            raise ValueError(f"items per chunk {self.n_items} not divisible by batch_size {self.batch_size}")
+            raise ValueError(f"items per chunk {self.n_items} (= seqs_per_chunk * n_pos * {self.J} blocks) "
+                             f"not divisible by per-rank batch_size {self.batch_size}")
         self.batches_per_epoch = self.n_items // self.batch_size
         self.shards_loaded = ["<stream>"]
 
-    def _build(self, c: int) -> dict:
+    def _build(self, e: int) -> dict:
+        c = e * self.world + self.rank  # global chunk of this rank's epoch e
         ch = self.producer.make_chunk(c)
         dev = ch["traces"].device
         perm = np.random.default_rng([self.seed, _TAG_TRACE_SHUFFLE, c]).permutation(self.n_items)
@@ -317,17 +401,20 @@ class StreamingTraceBatches(_Buffered):
 
 class StreamingLatentBatches(_Buffered):
     """LDM consumer: frozen-VAE latents of fresh positions, ``chunks_per_buffer``
-    chunks per "epoch" (buffer ``b`` = chunks ``b*cpb .. b*cpb + cpb - 1``).
+    chunks per "epoch" (buffer ``b`` = this rank's chunks ``b*cpb .. b*cpb + cpb - 1``, i.e. global chunks
+    ``j * world + rank``; ``batch_size`` is per rank).
 
-    Yields (on the producer's device) ``mu``, ``logvar`` ``[B, 12, d_latent]``
+    Yields (on the producer's device) ``mu``, ``logvar`` ``[B, n_layers, d_latent]``
     float32, ``seq_tokens [B, seq_len]`` long (the position's whole source
     sequence — the conditioner must only look at ``[..pos]``), ``pos [B]``,
     ``seq_id [B]`` long.
     """
 
     def __init__(self, producer: TraceProducer, vae, chunk_norm, *, batch_size: int, seed: int,
-                 chunks_per_buffer: int = 4, encode_positions: int = 256) -> None:
+                 chunks_per_buffer: int = 4, encode_positions: int = 256,
+                 rank: int | None = None, world: int | None = None) -> None:
         super().__init__()
+        self.rank, self.world = _rank_world(producer.plan, rank, world)
         from specdec_af.evaluate import encode_traces  # lazy: keep evaluate off the VAE path
         self._encode = encode_traces
         self.producer, self.vae, self.chunk_norm = producer, vae.eval(), chunk_norm.eval()
@@ -343,8 +430,8 @@ class StreamingLatentBatches(_Buffered):
     @torch.no_grad()
     def _build(self, b: int) -> dict:
         mus, lvs, toks, pos, sid = [], [], [], [], []
-        for c in range(b * self.chunks_per_buffer, (b + 1) * self.chunks_per_buffer):
-            ch = self.producer.make_chunk(c)
+        for j in range(b * self.chunks_per_buffer, (b + 1) * self.chunks_per_buffer):
+            ch = self.producer.make_chunk(j * self.world + self.rank)  # this rank's j-th global chunk
             tr = ch["traces"]
             for s in range(0, tr.shape[0], self.encode_positions):
                 mu, lv = self._encode(self.vae, self.chunk_norm, tr[s:s + self.encode_positions].float())
@@ -374,20 +461,26 @@ class StreamingLatentBatches(_Buffered):
 # Construction from config
 # ----------------------------------------------------------------------
 
+# trace_dtype / teacher_dtype / bos_id None = family default (GPT-2: fp16 traces, fp32 teacher, no BOS;
+# Llama: bf16 traces, bf16 teacher, BOS from the token meta, 128000 if absent). n_pos_<stage> (e.g.
+# n_pos_vae: 64, n_pos_dit: 32) override n_pos via stream_cfg_from(raw_cfg, stage=...).
 STREAM_DEFAULTS = dict(
     tokens_path=None, seqs_per_chunk=256, micro_bs=32, round_fp16=True, seed=1236,
-    model_name="openai-community/gpt2", seq_len=256, n_pos=16, p_min=32,
+    model_name=SPEC.hf_name, seq_len=256, n_pos=16, p_min=32,
     latent_chunks_per_buffer=4, gpt2_precision="fp32",
+    trace_dtype=None, teacher_dtype=None, bos_id=None, tokenizer_name=None,
 )
 
 
-def stream_cfg_from(raw_cfg: dict) -> dict:
-    """``STREAM_DEFAULTS`` ← ``cache_v2`` geometry ← ``stream:`` block, paths env-expanded."""
+def stream_cfg_from(raw_cfg: dict, stage: str | None = None) -> dict:
+    """``STREAM_DEFAULTS`` ← ``cache_v2`` geometry ← ``stream:`` block (← ``n_pos_<stage>``), paths env-expanded."""
     from specdec_af.utils.config import expand_env
     c2 = raw_cfg.get("cache_v2", {})
     out = {**STREAM_DEFAULTS, "model_name": raw_cfg.get("model", {}).get("name", STREAM_DEFAULTS["model_name"]),
            **{k: c2[k] for k in ("seq_len", "n_pos", "p_min") if k in c2},
            **(raw_cfg.get("stream") or {})}
+    if stage and out.get(f"n_pos_{stage}") is not None:
+        out["n_pos"] = int(out[f"n_pos_{stage}"])
     if out["tokens_path"]:
         out["tokens_path"] = expand_env(str(out["tokens_path"]))
     return out
@@ -401,22 +494,50 @@ def load_frozen_gpt2(name: str, device):
     return m
 
 
-def build_producer(scfg: dict, cache_dir: Path | str, *, device, val_shards: int | None = None,
-                   gpt2=None, include: np.ndarray | None = None) -> TraceProducer:
+def load_frozen_llama(name: str, device, dtype: str | torch.dtype = "bf16"):
+    """Frozen HF ``LlamaForCausalLM`` (gated repo: needs ``HF_TOKEN`` / cached login). ``dtype`` ``bf16``
+    (Llama's native; the production teacher) or ``fp32`` (parity tests)."""
+    from transformers import AutoModelForCausalLM
+    td = _TRACE_DTYPES[dtype] if isinstance(dtype, str) else dtype
+    m = AutoModelForCausalLM.from_pretrained(name, torch_dtype=td).to(device).eval()
+    for p in m.parameters():
+        p.requires_grad_(False)
+    return m
+
+
+def load_frozen(name: str, device, dtype: str | None = None):
+    """Family-dispatched teacher loader (``SPECDEC_FAMILY``); ``dtype`` None = family default."""
+    if SPEC.name == "llama32_1b":
+        return load_frozen_llama(name, device, dtype or "bf16")
+    return load_frozen_gpt2(name, device)
+
+
+def build_producer(scfg: dict, cache_dir: Path | str | None, *, device, val_shards: int | None = None,
+                   gpt2=None, include: np.ndarray | None = None, rank: int = 0, world: int = 1,
+                   n_pos: int | None = None) -> TraceProducer:
     """Producer over ``scfg['tokens_path']`` excluding the cache's pinned val sequences
     (and, rev-8, restricted to ``include`` if given). Scale-1 corpora hold val out by
-    document into a separate array (``val_held_out`` in the token meta): nothing to exclude."""
+    document into a separate array (``val_held_out`` in the token meta): nothing to exclude
+    (``cache_dir`` may then be None). ``rank`` / ``world``: DDP chunk assignment (see module doc);
+    ``n_pos`` overrides the per-sequence position count (VAE 64, DiT 32); ``gpt2`` is any pre-loaded teacher."""
     scfg = {**STREAM_DEFAULTS, **scfg}
     if not scfg["tokens_path"]:
         raise ValueError("stream.tokens_path is not set (run `python -m specdec_af.data.stream pretokenize`)")
-    seqs = TokenSequences(scfg["tokens_path"], scfg["seq_len"])
-    held_out = token_meta(scfg["tokens_path"]).get("val_held_out", False)
+    meta = token_meta(scfg["tokens_path"])
+    llama = SPEC.name != "gpt2"
+    bos = scfg["bos_id"]
+    if bos is None and llama:
+        bos = meta.get("window_bos_id", 128000)
+    seqs = TokenSequences(scfg["tokens_path"], scfg["seq_len"], bos_id=bos)
+    held_out = meta.get("val_held_out", False)
     plan = SequencePlan(len(seqs), seqs_per_chunk=scfg["seqs_per_chunk"], seed=scfg["seed"],
-                        exclude=() if held_out else val_seq_ranges(cache_dir, val_shards), include=include)
-    model = gpt2 if gpt2 is not None else load_frozen_gpt2(scfg["model_name"], device)
-    return TraceProducer(model, seqs, plan, n_pos=scfg["n_pos"], p_min=scfg["p_min"], seed=scfg["seed"],
+                        exclude=() if held_out else val_seq_ranges(cache_dir, val_shards), include=include,
+                        rank=rank, world=world)
+    model = gpt2 if gpt2 is not None else load_frozen(scfg["model_name"], device, scfg["teacher_dtype"])
+    return TraceProducer(model, seqs, plan, n_pos=int(n_pos or scfg["n_pos"]), p_min=scfg["p_min"], seed=scfg["seed"],
                          micro_bs=scfg["micro_bs"], round_fp16=scfg["round_fp16"],
-                         gpt2_precision=scfg["gpt2_precision"], device=device)
+                         gpt2_precision=scfg["gpt2_precision"], device=device,
+                         trace_dtype=scfg["trace_dtype"] or ("bf16" if llama else None), bos_id=bos)
 
 
 # ----------------------------------------------------------------------
@@ -424,12 +545,12 @@ def build_producer(scfg: dict, cache_dir: Path | str, *, device, val_shards: int
 # ----------------------------------------------------------------------
 
 def _cmd_pretokenize(args, raw_cfg, scfg) -> int:
-    from specdec_af.data.corpus import load_gpt2_tokenizer, load_wikitext_iter
+    from specdec_af.data.corpus import load_tokenizer, load_wikitext_iter
     c = raw_cfg["corpus"]
     out = Path(args.out or scfg["tokens_path"])
     print(f"pretokenize {c['name']}/{c['config']}/{c['split']} → {out}", flush=True)
     info = build_token_array(
-        load_gpt2_tokenizer(scfg["model_name"]),
+        load_tokenizer(scfg["tokenizer_name"] or scfg["model_name"]),
         load_wikitext_iter(c["name"], c["config"], c["split"], c["streaming"]),
         out, seq_len=scfg["seq_len"],
         meta={"corpus": f"{c['name']}/{c['config']}/{c['split']}", "tokenizer": scfg["model_name"]},
@@ -442,9 +563,9 @@ def _cmd_verify(args, raw_cfg, scfg, cache_dir, device) -> int:
     """Tokens == cache ``seq_tokens``; live traces ≈ cached ``chunks``; optional μ ≈ exported ``mu``."""
     seqs = TokenSequences(scfg["tokens_path"], scfg["seq_len"])
     plan = SequencePlan(len(seqs), seqs_per_chunk=1, seed=0)
-    prod = TraceProducer(load_frozen_gpt2(scfg["model_name"], device), seqs, plan, n_pos=scfg["n_pos"],
-                         p_min=scfg["p_min"], seed=0, micro_bs=scfg["micro_bs"],
-                         round_fp16=True, device=device)
+    prod = TraceProducer(load_frozen(scfg["model_name"], device, scfg["teacher_dtype"]), seqs, plan,
+                         n_pos=scfg["n_pos"], p_min=scfg["p_min"], seed=0, micro_bs=scfg["micro_bs"],
+                         round_fp16=True, device=device, trace_dtype=scfg["trace_dtype"])
     vae = cn = latents = index = None
     if args.checkpoint:
         from specdec_af.training.checkpoint import load_vae_checkpoint
@@ -505,7 +626,7 @@ def _cmd_bench(args, raw_cfg, scfg, cache_dir, device) -> int:
         _sync(); t0 = time.time()
         ds._buffer(c)
         _sync(); t_chunk.append(time.time() - t0)
-    cn = ChunkNorm(n_layers=12)
+    cn = ChunkNorm(n_layers=N_LAYERS_DEFAULT)
     cn.load_state_dict(torch.load(Path(cache_dir) / "chunk_norm_stats.pt", map_location="cpu", weights_only=True))
     cn = cn.to(device)
     mode = "option_d" if raw_cfg["vae"].get("decoder_output_space") == "raw" else "option_4"
