@@ -1,0 +1,6 @@
+# VAE capacity sweep arms (plan Phase 0d). Format:  name | config | extra trainer args
+# The VAE engineer owns the per-arm yaml files (d_latent / hidden width / residual blocks); edit paths to match.
+base_d256      | configs/llama1b_d256.yaml        |
+d512_w4096     | configs/llama1b.yaml             |
+d512_w4096_r3  | configs/llama1b_d512_r3.yaml     |
+d1024_w4096    | configs/llama1b_d1024.yaml       |

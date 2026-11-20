@@ -1,0 +1,105 @@
+# AICR launch scripts (Llama-3.2-1B port)
+
+Runbook for the B200 cluster (login.aicr.ai, account `p2026_0038_neu`). Rules encoded here come from the
+`aicr-cluster` skill: explicit `--time` and `--mem` everywhere, all outputs under `/scratch/$USER`, never home,
+whole-node `b200-fullnode` jobs for the main runs (QOS minimum is 8 GPU), `b200-devel` (2 GPU, 4 h) for gates.
+
+## Files
+
+| File | Role |
+|---|---|
+| `aicr_env.sh` | Sourced by every job: venv `/scratch/$USER/envs/specdec_llama`, `SPECDEC_FAMILY=llama32_1b`, caches on scratch, NCCL/torch env, W&B online + `aicr_wandb_check`. Repo expected at `$HOME/SDAF`. |
+| `_train_core.sh` | Builds and runs the `torchrun` command for `STAGE=vae|dit`; epilogue = `mirror_to_work.sh` + `wandb sync` fallback. Not submitted directly. |
+| `train_vae.sbatch`, `train_dit.sbatch` | One 24 h fullnode job (no chaining). |
+| `chain.sh` | Self-chaining 24 h link (the main-run launcher). |
+| `eval_node.sbatch` | One node, up to 8 concurrent single-GPU tasks from a task file. |
+| `capacity_sweep.sbatch` | 4 VAE arms x 2 GPU in one node. Arms in `sweep_arms.txt`. |
+| `devel_smoke.sbatch` | Phase 0c gates on `b200-devel`. |
+| `preflight.sbatch` | 5-minute plan-section-8 pre-flight. |
+| `submit_all.sh` | Prints (default) or submits the whole dependency graph. |
+
+Owned by other engineers and only called from here: `setup_env.sh`, `mirror_to_work.sh`, tokenization scripts,
+`audit_activations.py`.
+
+## One-time setup
+
+1. `bash scripts/aicr/setup_env.sh` (builds the venv, pulls the Llama snapshot into `/scratch/$USER/hf_cache`).
+2. **`wandb login`** on AICR (you run it; the scripts never touch the key). Writes `~/.netrc`. Training jobs abort before using any GPU time if
+   online W&B cannot authenticate (`aicr_wandb_check`). Escape hatch: `AICR_WANDB=offline` (the epilogue runs `wandb sync`) or `off`.
+3. `mkdir -p /scratch/$USER/specdec_af_llama/logs` (the `--output` directory must pre-exist; `submit_all.sh` does this).
+4. `sbatch scripts/aicr/preflight.sbatch` and read `logs/preflight-<id>.out`: it must end in `PREFLIGHT: ALL PASS`.
+5. Check the partition name: `sinfo -s; sacctmgr show qos format=name,maxtrespu`. The scripts assume `b200-fullnode` is a partition. If it is
+   a QOS on `b200-batch`, export `AICR_PARTITION=b200-batch AICR_QOS=b200-fullnode` (honoured by `submit_all.sh` and propagated to chain
+   successors) and for direct sbatch use `sbatch -p b200-batch --qos=b200-fullnode ...`.
+
+## Job graph
+
+```
+preflight ----------------------------+
+tokenize ---------------------------afterok--> gates (devel_smoke) --afterok--> capacity sweep --afterok--> VAE chain (held)
+                                                                                                           |
+                       VAE final.pt  ==ON_DONE_CMD (PHASE=post_vae)==>  VAE eval node (export + evals)
+                                                                    ==>  DiT-L chain  ||  DiT-B chain
+        DiT-x final.pt ==ON_DONE_CMD (PHASE=post_dit_x)==> DiT-x eval node
+```
+
+Print it: `bash scripts/aicr/submit_all.sh` (DRY_RUN=1 default). Submit it: `DRY_RUN=0 bash scripts/aicr/submit_all.sh` from the login node.
+Review points: after the gates (read the A2/A3 JSONs, fix `n_steps`, loss weights, batch) and after the sweep (choose the arm, set `CONFIG`).
+The VAE chain is submitted `--hold`; release it with `scontrol release <id>`. Downstream stages are started by the chain's own
+`ON_DONE_CMD` when `final.pt` appears, because the number of links a stage needs is not known in advance.
+
+## Artifacts
+
+All under `/scratch/$USER/specdec_af_llama/` (30-day purge!):
+
+- `outputs/train/<vae_run>/` and `outputs/ldm/<dit_run>/`: `checkpoints/{resume rotation, milestones, final.pt}`, `train.csv`, `inflight.jsonl`,
+  `manifest.json` (trainer), plus `launch_provenance.txt`, `STOP_CHAIN`, `ON_DONE_FIRED`, `MIRROR_FAILED` (these scripts)
+- `outputs/eval/<name>/`, `outputs/latents/<run>/`, `outputs/sweep/<tag>/<arm>/eval`, `outputs/gates/<job>/`
+- `tasks/*.txt` (generated eval task lists), `logs/` (`<name>-<jobid>.out|err`, `eval_<label>/task_NN_gpuG.log`, `sweep_<job>/<arm>.log`), `wandb/`
+- Mirror (milestones, finals, stats, manifests, configs, latents; never resume checkpoints): `/work/neu/p2026_0038_neu/$USER/llama1b/`
+  (about 35-45 GB; `/work` is 88% full: the pre-flight demands >= 70 GB free and the project owners should be told first).
+- Override roots with `SDAF_ROOT`, `SDAF_OUT`, `SDAF_WORK_MIRROR`, `SDAF_REPO`.
+
+## Chains: resume, stop, observe
+
+- **Start by hand:** `STAGE=vae RUN_NAME=vae_v3_main CONFIG=configs/llama1b.yaml N_STEPS=3910000 BETA_ANNEAL_STEPS=1564000 CHAIN_LEFT=3 sbatch -J vae-main scripts/aicr/chain.sh`
+  (DiT: `STAGE=dit DIT_SIZE=L RUN_NAME=dit_L_plain VAE_CHECKPOINT=... N_STEPS=980000 ...`). Defaults for the plain DiT recipe:
+  `OBJECTIVE=flow TERMINAL_LOGIT_KL=0.0 Z_SOURCE=mu TRAIN_HALF=all`.
+- **Each link** is 24 h (`--time=24:00:00`), trainer `MAX_WALL_MINUTES=1400`, `--exclusive`, 8 GPU, 112 CPU, `--mem=1200G`, `--no-requeue`.
+  It queues its successor (`afterany`) before training, then trains with `RESUME=auto`.
+- **Resume after a crash / dead chain:** resubmit the same command (same `RUN_NAME`); `RESUME=auto` takes the latest resume checkpoint.
+  A chain that stopped on its own wrote `<run_dir>/STOP_CHAIN`; delete it first.
+- **Stop a chain:** `touch <run_dir>/STOP_CHAIN` (one run) or `touch $SDAF_OUT/STOP_CHAIN` (all), then `scancel` the running link; pending links
+  start, see the file and exit 0 immediately. Also `scancel` them to free the queue (`squeue -u $USER -n vae-main`).
+- **Completion:** `checkpoints/final.pt` exists -> later links exit 0 at once, the finishing link cancels its own pending successor.
+- **Crash-loop guard:** a link failing in under 10 minutes writes `STOP_CHAIN` and cancels the successor.
+- **Progress:** W&B project `specdec-af-llama1b` (groups `vae`, `dit-L`, `dit-B`, `vae-sweep`, `eval`; one run per stage, fixed id = run name,
+  `resume=allow`); `tail -f logs/<name>-<jobid>.out`; `squeue -u $USER -o "%.10i %.12j %.9P %.4D %.10T %.11l %.11M %R"`;
+  `sacct -j <id> --format=JobID,State,Elapsed,ExitCode`; `tail -n3 outputs/train/<run>/train.csv`; `inflight.jsonl` for the in-flight evals.
+- State=COMPLETED is not success: check `final.pt` and the `manifest.json`.
+
+## Sizing (plan section 3; planning numbers, Phase 0 replaces them)
+
+| Run | GPUs | Link | Chain links | Est. wall | Positions seen | Steps |
+|---|---|---|---|---|---|---|
+| Pre-flight | 2 (devel) | 15 min | 1 | 5 min | - | - |
+| Gates / smokes | 2 (devel) | 4 h | 1 | 1-3 h | smokes 2k steps | 2k |
+| VAE capacity sweep | 8 (4 arms x 2) | 6 h | 1 | 3-6 h | 4 x ~30k steps | 30k/arm |
+| VAE main | 8 | 24 h | 3 (2 expected) | ~28 h (14-48) | 2.0B (31.25M seqs x 64) | 3.91M (8,192 items) |
+| DiT-B plain | 8 | 24 h | 3 | ~23 h (12-48) | 1.0B (31.25M seqs x 32) | 0.98M (1,024 pos) |
+| DiT-L plain | 8 | 24 h | 4 | ~35 h (18-70) | 1.0B (identical to B) | 0.98M |
+| VAE evals / DiT evals | 8 procs on 1 GPU each | 6 h | 1 each | ~4 h | - | - |
+
+If the bench says 2.0B VAE positions miss two links (44 h of training), reduce `N_STEPS` per the plan rule; do not shrink the model first.
+
+## Assumptions about other packages
+
+- Trainers accept the old CLI flags (`--config --run-name --n-steps --beta-anneal-steps --resume auto --max-wall-minutes --data-source
+  --wandb-project --dit-size --objective --terminal-logit-kl --z-source --train-half --vae-checkpoint ...`), are launched by `torchrun`, handle
+  rank/world, and take `--dit-size L`. `BATCH_SIZE` is passed through unchanged (global vs per-rank is the trainer's definition).
+- Configs expand `${SDAF_ROOT}` (and `${SCRATCH}`, which we set to the same root). `configs/llama1b.yaml` and the sweep yamls exist.
+- `mirror_to_work.sh <run_dir>` (env `STAGE RUN_NAME RUN_DIR` set) copies and sha256-verifies; nonzero exit on mismatch.
+- `scripts/aicr/audit_activations.py --config --out`; `python -m specdec_af.data.stream verify|bench --config` serve as parity and bench gates
+  (override with `AUDIT_CMD`, `PARITY_CMD`, `BENCH_CMD`).
+- Tokenization is submitted as `scripts/aicr/tokenize.sbatch` (override `TOKENIZE_SCRIPT`).
+- Extra eval measures (substitution, benchmarks, GLP measures) go in `EXTRA_VAE_TASKS` / `EXTRA_DIT_TASKS` task files, one single-GPU command per line.
