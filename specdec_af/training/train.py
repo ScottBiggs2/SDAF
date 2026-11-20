@@ -1240,7 +1240,7 @@ def main() -> int:
     )
     if tcfg.data_source == "stream":
         from specdec_af.data.stream import stream_cfg_from
-        tcfg.stream = stream_cfg_from(raw_cfg)
+        tcfg.stream = stream_cfg_from(raw_cfg, stage="vae")
     tcfg.loss_weights = loss_weights_from(raw_cfg["vae"].get("loss_weights"), block=args.block_weight,
                                           slot=args.slot_weight, terminal_logit_kl=args.terminal_logit_kl,
                                           normalize=False if args.no_normalize_weights else None)

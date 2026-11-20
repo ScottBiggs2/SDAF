@@ -32,6 +32,7 @@ export SPECDEC_FAMILY="${SPECDEC_FAMILY:-llama32_1b}"
 # Configs expand ${SCRATCH}/... and (llama1b.yaml, by assumption) ${SDAF_ROOT}/...; point SCRATCH at the
 # artifact root too so a config that still says ${SCRATCH}/specdec_af/... stays on /scratch.
 export SCRATCH="${SCRATCH:-$SDAF_ROOT}"
+export SPECDEC_ROOT="${SPECDEC_ROOT:-$SDAF_ROOT}"   # configs/llama1b.yaml paths expand ${SPECDEC_ROOT}
 
 # --- python hygiene ---
 export PYTHONNOUSERSITE=1            # never import ~/.local packages (shadowed torch bites)

@@ -23,7 +23,9 @@ cache_v2:                 # geometry shared with the stream producer
 stream:
   tokens_path: "${SPECDEC_ROOT:-./outputs/llama}/tokens/l1b/train.npy"
   seed: 1402
-  n_pos: 64
+  n_pos: 64               # default; per-stage override below
+  n_pos_vae: 64           # positions per sequence, VAE stage (train.py passes stage="vae")
+  n_pos_dit: 32           # DiT stage (train_ldm.py passes stage="dit"): sequences-seen = positions / n_pos
   seqs_per_chunk: 64      # per producer chunk: 4,096 positions × 16 blocks = 65,536 items = 64 per-rank batches (≈ 4.2 GB bf16 traces)
   micro_bs: 16            # sequences per Llama forward (data engineer retunes in the Phase-0 bench)
   round_fp16: false       # traces are not rounded to fp16: Llama massive activations can exceed 65,504
@@ -70,8 +72,72 @@ training:                 # per-rank batch 1,024 items × 8 ranks = 8,192 global
     keep_last: 3
     milestone_fracs: [0.01, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]   # weights-only, kept forever
 
-# ---- ldm: OWNED BY THE LDM ENGINEER (DiT-B / DiT-L, Llama conditioner). Placeholder; do not edit from the VAE side. ----
-ldm: {}
+# ---- ldm: plain DiT (B or L via --dit-size) with the Llama conditioner (specdec_af/ldm). lr 1e-4 (B) / 7e-5 (L): unvalidated until Phase 0c. ----
+ldm:
+  data_source: stream
+  z_source: mu
+  objective: flow           # plain DiT: flow only
+  condition:                # rev-8 ConditionSampler, Llama [MASK]
+    mask_id: 128002         # <|reserved_special_token_0|>: marks hidden slots; the conditioner maps it to a learned vector
+    p_null: 0.10            # all-mask window = the unconditional prior over prefixes
+    p_suffix: 0.75
+    p_holes: 0.15
+    m_mixture: [[0, 0, 0.15], [1, 8, 0.45], [9, -2, 0.25], [-1, -1, 0.15]]
+    holes_rate: [0.0, 0.5]
+  encoder:                  # Llama conditioner (specdec_af/ldm/prefix_block.py LlamaPrefixEncoder)
+    type: llama_layers
+    repo: meta-llama/Llama-3.2-1B
+    revision: null
+    path: null              # local snapshot dir (offline nodes); null = HF hub cache
+    init: pretrained        # "pretrained" | "random" (tests only)
+    n_layers: 2             # Llama layers 0-1, bidirectional, fine-tuned
+    trainable: true
+    lr_mult: 0.1            # pretrained layers: 0.1 × DiT lr
+    new_lr_mult: 1.0        # new head (RMSNorm + Linear) and [MASK] vector: DiT lr
+    d_cond: 1024            # conditioner output width = DiT cross-attention K/V input
+    mask_id: 128002
+  dit:                      # size B; --dit-size L = {depth 24, d_model 1024, n_heads 16}; n_tokens = 16 blocks (family default)
+    depth: 12
+    d_model: 768
+    n_heads: 12
+    mlp_hidden: null
+    self_attn_mask: full
+    mask_prestart: true
+  latent_interface:         # VAE v3: standardize per (block, dim); dead dims pinned (fit from the export's train rows)
+    standardize: true
+    drop_dead: true
+    fit_rows: 100000
+  loss_weights:
+    block: {0: 4.0, 15: 4.0}  # input + terminal block (TERMINAL_BLOCK = 15); "terminal" also accepted as a key
+    terminal_logit_kl: 0.0    # plain DiT: no lm_head / teacher logits on the training path
+  flow:
+    t_logit_mean: 0.0
+    t_logit_std: 1.0
+    p_token_t: 0.10
+  checkpoint:               # specdec_af/utils/ckpt_policy.py CheckpointPolicy
+    policy: true
+    every_minutes: 30       # resume checkpoints, rotating the last 3
+    keep_last: 3
+    milestone_fracs: [0.01, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]   # model + EMA only, kept forever
+  training:
+    batch_size: 128         # PER RANK (global 1,024 positions with 8 ranks)
+    lr: 1.0e-4              # B; L: 7e-5
+    weight_decay: 0.0
+    lr_schedule: cosine
+    lr_min_ratio: 0.1
+    lr_warmup_steps: 2000
+    grad_clip_norm: 1.0
+    ema_decay: 0.9999
+    n_steps: 976563         # 1.0B positions at global batch 1,024
+    precision: bf16         # autocast; fp32 params / EMA / optimizer
+    val_every_steps: 10000
+    val_positions: 5000
+    val_max_positions: 2048
+    inflight_every_steps: 10000
+    inflight_positions: 512
+    inflight_sampler_steps: 25
+    log_every: 50
+    seed: 0
 
 logging:
   wandb_project: specdec-af-llama1b

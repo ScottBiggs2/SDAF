@@ -964,7 +964,7 @@ def main() -> int:
         cfg.dit = {**cfg.dit, "self_attn_mask": args.self_attn_mask}
     if cfg.data_source == "stream":
         from specdec_af.data.stream import stream_cfg_from
-        cfg.stream = stream_cfg_from(raw)
+        cfg.stream = stream_cfg_from(raw, stage="dit")
     from specdec_af.models.family import assert_family
     assert_family(raw.get("model", {}).get("family"))
     check_wandb_login(cfg.wandb_project, bool(raw.get("logging", {}).get("require_wandb", False)))
