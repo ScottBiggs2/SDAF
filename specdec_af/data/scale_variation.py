@@ -23,6 +23,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from specdec_af.data.dataset import chunks_to_float32
 from specdec_af.models.chunk_index import N_LAYERS_DEFAULT, SLOT_NAMES, SLOT_OFFSETS
 
 
@@ -43,7 +44,7 @@ def _iter_flat_chunks(cache_dir: Path, block_rows: int = 256):
     for shard in shards:
         m = np.load(shard / "chunks.npy", mmap_mode="r")
         for i in range(0, m.shape[0], block_rows):
-            yield torch.from_numpy(np.asarray(m[i:i + block_rows], dtype=np.float32))
+            yield torch.from_numpy(chunks_to_float32(m[i:i + block_rows]))
 
 
 def compute_scale_variation(cache_dir: Path | str) -> dict:

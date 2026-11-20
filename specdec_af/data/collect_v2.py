@@ -9,7 +9,13 @@ same GPT-2 compute — disk, not compute, is the limit.
 Position sampling is a pure function of ``(seed, global_seq_idx, stream)``
 (``stream`` 0 = main, 1 = calibration), so any shard can be regenerated and a
 Stage-B continuation (``--seq-offset`` / ``--shard-offset``) draws fresh
-sequences under the same scheme.
+sequences under the same scheme. Llama windows start with BOS and positions whose
+token is BOS are never sampled (see :func:`sample_positions`; the draw additionally
+depends on the window's tokens, which are themselves a pure function of the index).
+
+Llama-3.2-1B caches store ``chunks.npy`` as bf16 raw bits in a ``uint16`` array
+(``[N_pos, 16, 31744]``, ``meta["chunk_dtype"] == "bf16"``); decode with
+:func:`specdec_af.data.dataset.chunks_to_float32`.
 
 Layout under ``${cache_dir}`` (``paths.cache_dir`` → ``.../cache_v2``)::
 
@@ -52,11 +58,12 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from specdec_af.data.corpus import iter_token_sequences, load_gpt2_tokenizer, load_wikitext_iter
-from specdec_af.data.dataset import list_shards
+from specdec_af.data.corpus import iter_token_sequences, load_tokenizer, load_wikitext_iter
+from specdec_af.data.dataset import chunks_to_float32, float32_to_bf16_bits, list_shards
 from specdec_af.data.scale_variation import save_scale_variation
 from specdec_af.models.chunk_index import D_CHUNK, TERMINAL_BLOCK, pack_chunks, unpack_slot
 from specdec_af.models.chunk_norm import ChunkNorm
+from specdec_af.models.family import SPEC
 from specdec_af.models.hooks import gather_hook_positions, register_hooks
 from specdec_af.utils.config import expand_env, load_config, pick_device
 
@@ -69,15 +76,39 @@ STREAM_CALIBRATION = 1
 # Sampling + gathering
 # ----------------------------------------------------------------------
 
+def model_n_layers(model) -> int:
+    """Transformer block count of an HF GPT-2 (``transformer.h``) or Llama (``model.layers``) model."""
+    inner = getattr(model, "transformer", None)
+    return len(inner.h) if inner is not None else len(model.model.layers)
+
+
 def sample_positions(
     global_seq_idx: int, *, seq_len: int, n_pos: int, p_min: int, seed: int,
-    stream: int = STREAM_MAIN,
+    stream: int = STREAM_MAIN, tokens: np.ndarray | None = None, bos_id: int | None = None,
 ) -> np.ndarray:
-    """Sorted ``n_pos`` distinct positions in ``[p_min, seq_len - 1]`` for one sequence."""
+    """Sorted ``n_pos`` distinct positions in ``[p_min, seq_len - 1]`` for one sequence.
+
+    Seeding is ``rng([seed, global_seq_idx, stream])`` (deterministic per sequence). With ``bos_id``
+    and the window's ``tokens`` (Llama), candidate positions are those whose token is not BOS (BOS is
+    the attention-sink position with massive activations, and GLP excludes it too); the same RNG draws
+    ``n_pos`` of them. ``bos_id=None`` is the original GPT-2 draw, bit-for-bit. If fewer than ``n_pos``
+    non-BOS positions exist (a window of near-empty documents) the draw is topped up from the BOS
+    positions rather than failing mid-stream."""
     if n_pos > seq_len - p_min:
         raise ValueError(f"n_pos={n_pos} > available positions {seq_len - p_min}")
     rng = np.random.default_rng([seed, global_seq_idx, stream])
-    return np.sort(rng.choice(np.arange(p_min, seq_len), size=n_pos, replace=False))
+    cand = np.arange(p_min, seq_len)
+    if bos_id is not None:
+        if tokens is None:
+            raise ValueError("bos_id given without the window's tokens")
+        is_bos = np.asarray(tokens)[p_min:seq_len] == bos_id
+        if (~is_bos).sum() >= n_pos:
+            cand = cand[~is_bos]
+        else:  # keep every non-BOS position, fill the rest from BOS positions (deterministic)
+            keep, bos_pos = cand[~is_bos], cand[is_bos]
+            extra = rng.choice(bos_pos, size=n_pos - keep.size, replace=False)
+            return np.sort(np.concatenate([keep, extra]))
+    return np.sort(rng.choice(cand, size=n_pos, replace=False))
 
 
 def iter_sequences(
@@ -112,11 +143,12 @@ def iter_sequences(
 @torch.no_grad()
 def gather_chunks(model, buffer: dict[str, Tensor], input_ids: Tensor, positions: Tensor, *,
                   gather: dict | None = None) -> Tensor:
-    """Forward ``input_ids`` and return packed chunks ``[B * n_pos, J, D_CHUNK]`` (fp32, on device).
+    """Forward ``input_ids`` and return packed chunks ``[B * n_pos, n_layers, D_CHUNK]`` (the model's activation
+    dtype: fp32 for the fp32 GPT-2 teacher, bf16 for a bf16 Llama; on device).
 
     ``gather``: the dict passed to ``register_hooks(model, gather=...)`` — positions are
     then gathered inside the hooks (same values, a fraction of the activation memory)."""
-    n_layers = len(model.transformer.h)
+    n_layers = model_n_layers(model)
     if gather is None:
         model(input_ids=input_ids)
         hooks = gather_hook_positions(buffer, positions)
@@ -131,9 +163,11 @@ def gather_chunks(model, buffer: dict[str, Tensor], input_ids: Tensor, positions
     return chunks.reshape(-1, n_layers, chunks.shape[-1])
 
 
-def _positions_for(start: int, n: int, *, seq_len, n_pos, p_min, seed, stream) -> np.ndarray:
+def _positions_for(start: int, n: int, *, seq_len, n_pos, p_min, seed, stream, tokens=None,
+                   bos_id=None) -> np.ndarray:
     return np.stack([
-        sample_positions(start + r, seq_len=seq_len, n_pos=n_pos, p_min=p_min, seed=seed, stream=stream)
+        sample_positions(start + r, seq_len=seq_len, n_pos=n_pos, p_min=p_min, seed=seed, stream=stream,
+                         tokens=None if tokens is None else tokens[r], bos_id=bos_id)
         for r in range(n)
     ])
 
@@ -151,14 +185,16 @@ def run_calibration_v2(
     main sampling distribution (calibration RNG stream) over the first
     ``n_seq`` sequences."""
     handles, buffer = register_hooks(model)
-    cn = ChunkNorm(n_layers=len(model.transformer.h)).to(device)
+    cn = ChunkNorm(n_layers=model_n_layers(model)).to(device)
+    bos_id = getattr(corpus_iter, "bos_id", None)  # Llama token arrays: BOS windows, BOS never sampled
 
     def _batches():
         for start, ids in iter_sequences(tokenizer, corpus_iter, seq_len=seq_len,
                                          batch_size=batch_size, n_seq=n_seq):
             pos = _positions_for(start, ids.shape[0], seq_len=seq_len, n_pos=n_pos,
-                                 p_min=p_min, seed=seed, stream=STREAM_CALIBRATION)
-            yield gather_chunks(model, buffer, ids.to(device), torch.from_numpy(pos).to(device))
+                                 p_min=p_min, seed=seed, stream=STREAM_CALIBRATION,
+                                 tokens=ids.numpy(), bos_id=bos_id)
+            yield gather_chunks(model, buffer, ids.to(device), torch.from_numpy(pos).to(device)).float()
 
     try:
         cn.fit(_batches())
@@ -209,8 +245,11 @@ def collect_v2(
     batch_size: int = 32,
     corpus: str = "",
     device: torch.device | str = "cpu",
+    trace_dtype: str | None = None,
 ) -> dict:
     """Collect ``n_seq`` sequences × ``n_pos`` positions into whole-sequence shards.
+
+    ``trace_dtype``: ``"fp16"`` (GPT-2 default) or ``"bf16"`` (Llama default; stored as uint16 bits).
 
     Returns a summary dict (shards written, positions, bytes, wall time).
     Refuses to overwrite an existing shard directory.
@@ -222,7 +261,11 @@ def collect_v2(
         if shard_dir(cache_dir, s).exists():
             raise FileExistsError(f"{shard_dir(cache_dir, s)} exists; refusing to overwrite")
 
-    n_layers = len(model.transformer.h)
+    trace_dtype = trace_dtype or ("bf16" if SPEC.name == "llama32_1b" else "fp16")
+    if trace_dtype not in ("fp16", "bf16"):
+        raise ValueError(f"trace_dtype={trace_dtype!r}; expected fp16 or bf16")
+    n_layers = model_n_layers(model)
+    bos_id = getattr(corpus_iter, "bos_id", None)
     handles, buffer = register_hooks(model)
     t0 = time.time()
     written: list[str] = []
@@ -247,7 +290,7 @@ def collect_v2(
                 "format": FORMAT, "shard_idx": shard_idx, "seq_len": seq_len, "n_pos": n_pos,
                 "p_min": p_min, "seed": seed, "corpus": corpus, "n_seq": int(take),
                 "n_pos_total": int(n_p), "seq_offset": int(pend_start), "d_chunk": D_CHUNK,
-                "n_layers": n_layers,
+                "n_layers": n_layers, "chunk_dtype": trace_dtype, "bos_id": bos_id,
             }
             path = shard_dir(cache_dir, shard_idx)
             _write_shard(
@@ -278,9 +321,12 @@ def collect_v2(
             if pend_start is None:
                 pend_start = start
             pos = _positions_for(start, ids.shape[0], seq_len=seq_len, n_pos=n_pos,
-                                 p_min=p_min, seed=seed, stream=STREAM_MAIN)
+                                 p_min=p_min, seed=seed, stream=STREAM_MAIN, tokens=ids.numpy(), bos_id=bos_id)
             chunks = gather_chunks(model, buffer, ids.to(device), torch.from_numpy(pos).to(device))
-            pend_chunks.append(chunks.to(torch.float16).cpu().numpy())
+            if trace_dtype == "bf16":  # numpy has no bf16: raw bits in uint16
+                pend_chunks.append(float32_to_bf16_bits(chunks.float().cpu().numpy()))
+            else:
+                pend_chunks.append(chunks.to(torch.float16).cpu().numpy())
             pend_tokens.append(ids.numpy())
             pend_pos.append(pos)
             _flush()
@@ -342,13 +388,14 @@ def cache_roundtrip_check_v2(
     pos = np.load(path / "pos.npy").astype(np.int64)
     n = min(n_check, chunks.shape[0])
 
-    terminal = torch.from_numpy(np.array(chunks[:n], dtype=np.float32)).to(device)
-    terminal = unpack_slot(terminal, TERMINAL_BLOCK, "boundary_out")  # [n, 768]
-    logits_cache = model.lm_head(terminal)
+    terminal = torch.from_numpy(chunks_to_float32(np.array(chunks[:n]))).to(device)
+    terminal = unpack_slot(terminal, TERMINAL_BLOCK, "boundary_out")  # [n, d_model]
+    terminal = terminal.to(next(model.lm_head.parameters()).dtype)
+    logits_cache = model.lm_head(terminal).float()
 
     uniq, inv = np.unique(pos_seq_idx[:n], return_inverse=True)
     seqs = torch.from_numpy(seq_tokens[uniq].astype(np.int64)).to(device)
-    ref = model(input_ids=seqs).logits  # [n_uniq, seq_len, V]
+    ref = model(input_ids=seqs).logits.float()  # [n_uniq, seq_len, V]
     ref_logits = ref[torch.from_numpy(inv).to(device), torch.from_numpy(pos[:n]).to(device)]
 
     c1, r1 = logits_cache.argmax(-1), ref_logits.argmax(-1)
@@ -378,7 +425,7 @@ def _build_corpus(cfg: dict, split: str, tokens: str | None = None, interleave: 
         from specdec_af.data.mixture import InterleavedSequences
         return InterleavedSequences(tokens, cfg["cache_v2"]["seq_len"])
     if tokens:
-        from specdec_af.data.stream import TokenSequences
+        from specdec_af.data.stream import TokenSequences  # bos_id from the token meta (Llama BOS windows)
         return TokenSequences(tokens, cfg["cache_v2"]["seq_len"])
     return load_wikitext_iter(
         corpus_name=cfg["corpus"]["name"], corpus_config=cfg["corpus"]["config"],
@@ -387,8 +434,6 @@ def _build_corpus(cfg: dict, split: str, tokens: str | None = None, interleave: 
 
 
 def main() -> int:
-    from transformers import GPT2LMHeadModel
-
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--config", type=str, default="configs/default.yaml")
     p.add_argument("--cache-dir", type=str, default=None, help="default: paths.cache_dir")
@@ -435,10 +480,9 @@ def main() -> int:
     print(f"seq_len={common['seq_len']} n_pos={common['n_pos']} p_min={common['p_min']} seed={seed} "
           f"n_seq={n_seq} seqs_per_shard={sps} seq_offset={args.seq_offset}", flush=True)
 
-    model = GPT2LMHeadModel.from_pretrained(cfg["model"]["name"]).to(device).eval()
-    for param in model.parameters():
-        param.requires_grad_(False)
-    tokenizer = load_gpt2_tokenizer(cfg["model"]["name"])
+    from specdec_af.data.stream import load_frozen  # family-dispatched (GPT-2 fp32 / Llama bf16)
+    model = load_frozen(cfg["model"]["name"], device, (cfg.get("stream") or {}).get("teacher_dtype"))
+    tokenizer = load_tokenizer(cfg["model"].get("tokenizer") or cfg["model"]["name"]) if not args.tokens else None
     corpus_name = (f"interleaved:{args.tokens}" if args.interleave else args.tokens) or f"{cfg['corpus']['name']}/{cfg['corpus']['config']}/{split}"
 
     if args.stage in ("all", "calibration"):

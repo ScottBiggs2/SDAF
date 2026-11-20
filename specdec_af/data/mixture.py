@@ -1,4 +1,4 @@
-"""Scale-1 corpus: a token-budgeted mixture of HF document datasets → flat uint16 arrays.
+"""Scale-1 corpus: a token-budgeted mixture of HF document datasets → flat uint16 / uint32 arrays.
 
 Replaces :func:`~specdec_af.data.stream.build_token_array` (one in-RAM int32
 array, WikiText line packing) for multi-billion-token document corpora:
@@ -11,8 +11,15 @@ array, WikiText line packing) for multi-billion-token document corpora:
     of documents to a separate ``val.npy``. Train and val share no document by
     construction (identical texts land on the same side), so the stream needs no
     val-range exclusion: ``train_meta.json`` says ``val_held_out: true``.
+  - **Llama-3 family** (``SPECDEC_FAMILY=llama32_1b``): the vocab (128,256) overflows uint16, so the
+    dtype follows the vocab size (uint32 there; ``dtype`` in every meta). Documents are
+    **BOS-prefixed** (``delim="bos_prefix"``, id ``tokenizer.bos_token_id`` = 128000) instead of
+    EOS-suffixed, and the model windows are ``[BOS] + 255`` corpus tokens: the array is cut with stride
+    ``seq_len - 1`` and :class:`~specdec_af.data.stream.TokenSequences` prepends BOS to each window
+    (``window_bos_id`` / ``window_stride`` in the meta). A window that starts exactly on a document
+    boundary carries a doubled BOS (rare, harmless; BOS positions are never sampled).
   - **Chunked, per-source.** ``tokenize`` streams one source until its train token
-    quota and writes fixed-size uint16 shards (vocab 50,257 < 2¹⁶) plus a
+    quota and writes fixed-size shards (uint16 for GPT-2) plus a
     ``source_meta.json``; sources run as separate jobs. ``concat`` joins the
     sources' shards (mixture order) into ``train.npy`` / ``val.npy`` with an
     incremental sha256 and per-source token ranges (sequence → source attribution).
@@ -40,7 +47,13 @@ from typing import Iterable, Iterator
 import numpy as np
 
 EOS_ID = 50256  # GPT-2 <|endoftext|>
+BOS_ID_LLAMA3 = 128000  # <|begin_of_text|>
 _U16_MAX = np.iinfo(np.uint16).max
+
+
+def token_dtype(vocab_size: int) -> np.dtype:
+    """Smallest unsigned dtype holding ids ``[0, vocab_size)`` among uint16 / uint32."""
+    return np.dtype(np.uint16 if vocab_size - 1 <= _U16_MAX else np.uint32)
 
 
 def is_val_doc(text: str, *, val_frac: float, salt: str) -> bool:
@@ -64,8 +77,12 @@ def load_docs(path: str, config: str | None = None, split: str = "train", *, tex
 
 def tokenize_source(tokenizer, docs: Iterable[str], out_dir: Path | str, *, quota: int, val_frac: float,
                     salt: str, shard_tokens: int = 100_000_000, docs_per_batch: int = 1024,
-                    eos_id: int = EOS_ID, meta: dict | None = None) -> dict:
-    """Tokenize ``docs`` until ``quota`` train tokens; uint16 shards + ``source_meta.json``.
+                    eos_id: int = EOS_ID, meta: dict | None = None, delim: str = "eos_suffix",
+                    delim_id: int | None = None, dtype: str | np.dtype | None = None) -> dict:
+    """Tokenize ``docs`` until ``quota`` train tokens; shards + ``source_meta.json``.
+
+    ``delim`` ``"eos_suffix"`` (GPT-2: ``doc + [EOS]``) or ``"bos_prefix"`` (Llama-3: ``[BOS] + doc``);
+    ``delim_id`` defaults to ``eos_id``. ``dtype`` defaults to uint16 / uint32 by ``len(tokenizer)``.
 
     The document that crosses the quota is kept whole and is the last one read
     (train exceeds ``quota`` by < one document; independent of ``docs_per_batch``).
@@ -75,8 +92,12 @@ def tokenize_source(tokenizer, docs: Iterable[str], out_dir: Path | str, *, quot
     if (out_dir / "source_meta.json").exists():
         raise FileExistsError(f"{out_dir}/source_meta.json exists; refusing to overwrite")
     out_dir.mkdir(parents=True, exist_ok=True)
-    if len(tokenizer) - 1 > _U16_MAX:
-        raise ValueError(f"vocab {len(tokenizer)} does not fit uint16")
+    if delim not in ("eos_suffix", "bos_prefix"):
+        raise ValueError(f"delim={delim!r}; expected 'eos_suffix' or 'bos_prefix'")
+    delim_id = int(eos_id if delim_id is None else delim_id)
+    dt = np.dtype(dtype) if dtype is not None else token_dtype(len(tokenizer))
+    if max(len(tokenizer) - 1, delim_id) > np.iinfo(dt).max:
+        raise ValueError(f"vocab {len(tokenizer)} does not fit {dt}")
     tokenizer.model_max_length = 1 << 30  # documents are packed later; silence the length warning
     state = {s: {"parts": [], "n_buf": 0, "shards": [], "n_tokens": 0, "n_docs": 0} for s in ("train", "val")}
     t0 = time.time()
@@ -101,8 +122,11 @@ def tokenize_source(tokenizer, docs: Iterable[str], out_dir: Path | str, *, quot
                 break
             split = "val" if is_val_doc(text, val_frac=val_frac, salt=salt) else "train"
             st = state[split]
-            arr = np.empty(len(x) + 1, dtype=np.uint16)
-            arr[:-1], arr[-1] = x, eos_id
+            arr = np.empty(len(x) + 1, dtype=dt)
+            if delim == "bos_prefix":
+                arr[0], arr[1:] = delim_id, x
+            else:
+                arr[:-1], arr[-1] = x, delim_id
             st["parts"].append(arr)
             st["n_buf"] += arr.size
             st["n_tokens"] += arr.size
@@ -130,7 +154,8 @@ def tokenize_source(tokenizer, docs: Iterable[str], out_dir: Path | str, *, quot
     if state["train"]["n_tokens"] < quota:
         print(f"  WARN: source exhausted at {state['train']['n_tokens']} < quota {quota}", flush=True)
     info = {
-        "quota": int(quota), "val_frac": val_frac, "salt": salt, "eos_id": eos_id,
+        "quota": int(quota), "val_frac": val_frac, "salt": salt, "eos_id": delim_id, "delim": delim,
+        "delim_id": delim_id, "dtype": dt.name,
         "wall_seconds": time.time() - t0, **(meta or {}),
         **{s: {k: state[s][k] for k in ("n_tokens", "n_docs", "shards")} for s in state},
     }
@@ -138,7 +163,7 @@ def tokenize_source(tokenizer, docs: Iterable[str], out_dir: Path | str, *, quot
     return info
 
 
-def concat_mixture(root: Path | str, sources: list[str], *, seq_len: int) -> dict:
+def concat_mixture(root: Path | str, sources: list[str], *, seq_len: int, bos_windows: bool | None = None) -> dict:
     """Join each source's shards (in ``sources`` order) into ``root/{train,val}.npy`` + ``*_meta.json``.
 
     The meta files follow :func:`~specdec_af.data.stream._meta_path` so
@@ -150,6 +175,14 @@ def concat_mixture(root: Path | str, sources: list[str], *, seq_len: int) -> dic
     if len(salts) != 1:
         raise ValueError(f"sources were split with different salts: {salts}")
     salt, first = salts.pop(), metas[sources[0]]
+    dtypes = {m.get("dtype", "uint16") for m in metas.values()}
+    if len(dtypes) != 1:
+        raise ValueError(f"sources have different token dtypes: {dtypes}")
+    dt = np.dtype(dtypes.pop())
+    # bos_windows: model windows are [BOS] + (seq_len - 1) array tokens (Llama); default = BOS-prefixed docs
+    if bos_windows is None:
+        bos_windows = first.get("delim") == "bos_prefix"
+    stride = seq_len - 1 if bos_windows else seq_len
     out = {}
     for split in ("train", "val"):
         path = root / f"{split}.npy"
@@ -157,7 +190,7 @@ def concat_mixture(root: Path | str, sources: list[str], *, seq_len: int) -> dic
             raise FileExistsError(f"{path} exists; refusing to overwrite")
         total = sum(metas[s][split]["n_tokens"] for s in sources)
         tmp = root / f"{split}.tmp.npy"
-        arr = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.uint16, shape=(total,))
+        arr = np.lib.format.open_memmap(tmp, mode="w+", dtype=dt, shape=(total,))
         h, off, ranges = hashlib.sha256(), 0, []
         for s in sources:
             lo = off
@@ -166,12 +199,14 @@ def concat_mixture(root: Path | str, sources: list[str], *, seq_len: int) -> dic
                 arr[off:off + x.size] = x
                 h.update(x.tobytes())
                 off += x.size
-            ranges.append({"source": s, "token_start": lo, "token_end": off,
+            ranges.append({"source": s, "token_start": lo, "token_end": off, "n_tokens": off - lo,
                            "n_docs": metas[s][split]["n_docs"], "corpus": metas[s].get("corpus")})
         arr.flush()
         del arr
         tmp.rename(path)
-        info = {"n_tokens": int(total), "seq_len": seq_len, "n_seq": int(total // seq_len), "dtype": "uint16",
+        info = {"n_tokens": int(total), "seq_len": seq_len, "n_seq": int(total // stride), "dtype": dt.name,
+                "window_stride": stride, "window_bos_id": first["delim_id"] if bos_windows else None,
+                "delim": first.get("delim", "eos_suffix"),
                 "sha256": h.hexdigest(), "split": split, "val_held_out": True, "val_frac": first["val_frac"],
                 "salt": salt, "eos_id": first["eos_id"], "sources": ranges, "tokenizer": first.get("tokenizer")}
         (root / f"{split}_meta.json").write_text(json.dumps(info, indent=2))
@@ -194,9 +229,10 @@ class InterleavedSequences:
         from specdec_af.data.stream import TokenSequences, token_meta
         self.base = TokenSequences(tokens_path, seq_len)
         self.path, self.seq_len = self.base.path, int(seq_len)
+        self.bos_id, stride = self.base.bos_id, self.base.stride
         srcs = token_meta(tokens_path)["sources"]
-        self.first = np.array([-(-r["token_start"] // self.seq_len) for r in srcs], dtype=np.int64)
-        per = min(r["token_end"] // self.seq_len - f for r, f in zip(srcs, self.first))
+        self.first = np.array([-(-r["token_start"] // stride) for r in srcs], dtype=np.int64)
+        per = min(r["token_end"] // stride - f for r, f in zip(srcs, self.first))
         self.k, self.n_seq = len(srcs), int(per) * len(srcs)
 
     def __len__(self) -> int:
@@ -215,7 +251,8 @@ class InterleavedSequences:
 def seq_source(meta: dict, seq_ids: np.ndarray) -> np.ndarray:
     """Source index (into ``meta['sources']``) of each sequence's first token."""
     starts = np.array([r["token_start"] for r in meta["sources"]], dtype=np.int64)
-    return np.searchsorted(starts, np.asarray(seq_ids, dtype=np.int64) * meta["seq_len"], side="right") - 1
+    stride = meta.get("window_stride", meta["seq_len"])
+    return np.searchsorted(starts, np.asarray(seq_ids, dtype=np.int64) * stride, side="right") - 1
 
 
 # ----------------------------------------------------------------------
@@ -238,18 +275,21 @@ def main() -> int:
     root = Path(args.out or expand_env(mx["root"]))
     seq_len = int(cfg["cache_v2"]["seq_len"])
     if args.cmd == "tokenize":
-        from specdec_af.data.corpus import load_gpt2_tokenizer
+        from specdec_af.data.corpus import doc_delimiter, load_tokenizer
         src = mx["sources"][args.source]
         quota = int(args.quota if args.quota is not None else src["quota"])
         corpus = "/".join(str(x) for x in (src["path"], src.get("config"), src.get("split", "train")) if x)
         print(f"tokenize {args.source} ({corpus}) → {root / args.source}  quota={quota:,}", flush=True)
+        tok = load_tokenizer(mx.get("tokenizer") or cfg["model"]["name"])
+        delim, delim_id = doc_delimiter(tok)
         info = tokenize_source(
-            load_gpt2_tokenizer(cfg["model"]["name"]),
+            tok,
             load_docs(src["path"], src.get("config"), src.get("split", "train"),
                       text_field=src.get("text_field", "text"), shuffle_seed=mx.get("shuffle_seed")),
             root / args.source, quota=quota, val_frac=float(mx["val_frac"]), salt=str(mx["salt"]),
             shard_tokens=int(mx.get("shard_tokens", 100_000_000)),
-            meta={"source": args.source, "corpus": corpus, "tokenizer": cfg["model"]["name"]},
+            delim=delim, delim_id=delim_id,
+            meta={"source": args.source, "corpus": corpus, "tokenizer": mx.get("tokenizer") or cfg["model"]["name"]},
         )
         print(json.dumps({k: v for k, v in info.items() if k not in ("train", "val")}, indent=2), flush=True)
         print(f"train {info['train']['n_tokens']:,} tok / {info['train']['n_docs']:,} docs   "

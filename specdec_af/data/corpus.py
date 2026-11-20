@@ -25,6 +25,31 @@ def load_gpt2_tokenizer(name: str = "openai-community/gpt2") -> GPT2TokenizerFas
     return tok
 
 
+def load_tokenizer(name: str | None = None):
+    """Tokenizer of the active family. ``None`` -> the family's default HF repo. GPT-2 names keep the
+    exact :func:`load_gpt2_tokenizer` path; anything else (Llama-3: ``meta-llama/Llama-3.2-1B``, gated, needs
+    ``HF_TOKEN``) goes through ``AutoTokenizer``. Use ``add_special_tokens=False`` when encoding: documents
+    are delimited by :func:`doc_delimiter`, not by the tokenizer."""
+    from specdec_af.models.family import SPEC
+    name = name or SPEC.hf_name
+    if "gpt2" in name.lower():
+        return load_gpt2_tokenizer(name)
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(name, use_fast=True)
+
+
+def doc_delimiter(tokenizer, family: str | None = None) -> tuple[str, int]:
+    """``(mode, token_id)`` document delimiter of a family: GPT-2 appends ``<|endoftext|>`` after each
+    document (``"eos_suffix"``); Llama-3 puts ``<|begin_of_text|>`` (``tokenizer.bos_token_id``, 128000)
+    before each document (``"bos_prefix"``)."""
+    from specdec_af.models.family import SPEC
+    if (family or SPEC.name) == "gpt2":
+        return "eos_suffix", int(tokenizer.eos_token_id)
+    if tokenizer.bos_token_id is None:
+        raise ValueError("tokenizer has no bos_token_id; the Llama window layout needs one")
+    return "bos_prefix", int(tokenizer.bos_token_id)
+
+
 def load_wikitext_iter(
     corpus_name: str = "wikitext",
     corpus_config: str = "wikitext-103-raw-v1",
