@@ -39,6 +39,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+from specdec_af.analysis.consistency import INTRA_IDENTITIES
+
 
 CONDITIONS = ("qz_mean", "qz_sample", "prior", "wrong_z")
 CONDITION_COLORS = {"qz_mean": "tab:green", "qz_sample": "tab:olive",
@@ -276,7 +278,7 @@ def plot_per_block_compare(runs: list[EvalRun], out_dir: Path, split: str = "val
 
 
 def plot_consistency_compare(runs: list[EvalRun], out_dir: Path, split: str = "val") -> Path:
-    names = ("c_attn", "c_fc", "mlp_proj", "ln_1", "ln_2")
+    names = (*INTRA_IDENTITIES, "ln_1", "ln_2")  # family-resolved (GPT-2: c_attn/c_fc/mlp_proj; Llama: qkv/gate/up/down)
     fig, axes = plt.subplots(1, len(names), figsize=(4 * len(names), 4), squeeze=False)
     floor_drawn = False
     for r in runs:
@@ -304,6 +306,35 @@ def plot_consistency_compare(runs: list[EvalRun], out_dir: Path, split: str = "v
 
 
 # ----------------------------------------------------------------------
+# W&B: the shared ``eval`` group (every eval entry point calls this when --wandb-project is given)
+# ----------------------------------------------------------------------
+
+def log_eval_wandb(project: str | None, name: str, scalars: dict, *, out_dir: Path | str, config: dict | None = None,
+                   tables: dict | None = None, job_type: str | None = None, entity: str | None = None,
+                   group: str = "eval") -> str | None:
+    """Log an eval's summary metrics as one W&B run in ``group`` (default ``eval``). No-op (returns None)
+    when ``project`` is falsy or ``"none"``. ``scalars`` is flattened like ``wandb_post.flatten_scalars``;
+    PNGs in ``out_dir`` and ``tables`` ``{key: (columns, rows)}`` are attached. The run id is stored in
+    ``out_dir/wandb_run_id.txt`` (re-running an eval into the same dir resumes its run)."""
+    if not project or str(project).lower() == "none":
+        return None
+    from specdec_af.analysis.wandb_post import flatten_scalars
+    from specdec_af.training.train import WandbLogger
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wb = WandbLogger(project, run_dir=out_dir, run_name=name, config=config or {}, entity=entity, group=group,
+                     job_type=job_type or name.split("/")[0])
+    wb.summary({f"eval/{k}": v for k, v in flatten_scalars(scalars).items()})
+    wb.log_media(images={f"eval/{p.stem}": p for p in sorted(out_dir.glob("*.png"))},
+                 tables={f"eval/{k}": v for k, v in (tables or {}).items()})
+    url = wb.url
+    wb.finish()
+    if url:
+        print(f"wandb: group {group} -> {url}", flush=True)
+    return url
+
+
+# ----------------------------------------------------------------------
 # CLI
 # ----------------------------------------------------------------------
 
@@ -321,6 +352,7 @@ def main() -> int:
     p.add_argument("--run", action="append", required=True,
                    help="One or more eval runs as 'name=path/to/eval_dir' or just 'path'")
     p.add_argument("--out", type=str, required=True)
+    p.add_argument("--wandb-project", default=None, help="log the comparison to W&B group 'eval' (off if unset)")
     args = p.parse_args()
 
     out_dir = Path(args.out)
@@ -335,6 +367,8 @@ def main() -> int:
              plot_consistency_compare(runs, out_dir)]
     print("\nplots:", *[f"  {p_}" for p_ in paths], sep="\n", flush=True)
     print(f"\nsummary: {out_dir / 'comparison.txt'}", flush=True)
+    log_eval_wandb(args.wandb_project, f"compare/{out_dir.name}", json.loads((out_dir / "comparison.json").read_text()),
+                   out_dir=out_dir, job_type="compare")
     return 0
 
 

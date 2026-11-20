@@ -3,15 +3,22 @@
 Every continuation token t_k at position p_k is scored teacher-forced from the
 real prefix ``x_{≤p_k}`` by three readers, on identical positions:
 
-  - ``gpt2``  : the teacher's own logits at p_k
-  - ``floor`` : the live block-11 chunk at p_k → VAE μ → decoder → ``lm_head`` of the
+  - ``gpt2``  : the teacher's own logits at p_k (named ``llama`` under ``SPECDEC_FAMILY=llama32_1b``;
+                :data:`TEACHER`)
+  - ``floor`` : the live terminal-block chunk at p_k → VAE μ → decoder → ``lm_head`` of the
                 decoded ``boundary_out`` (the LDM suite's VAE floor readout)
   - ``dit``   : a DiT sample conditioned on ``x_{≤p_k}`` (suffix m = W−1, the suite's
-                ``mfull``) → decoded block 11 → ``lm_head`` of ``boundary_out``
+                ``mfull``) → decoded terminal block → ``lm_head`` of ``boundary_out``
 
-GPT-2 is always run (its passthrough gives the live chunks and the teacher for the
+The teacher reader is always run (its passthrough gives the live chunks and the teacher for the
 fidelity metrics). Sequences are left-truncated to the last ``max_len`` tokens
-(256, or the DiT's ``n_positions`` if smaller) and padded to ``max_len``.
+(256, or the DiT's ``n_positions`` if smaller) and padded to ``max_len``. Special tokens per family:
+GPT-2 has no BOS (an empty context gets an ``<|endoftext|>`` prefix, id 50256); Llama-3 sequences start
+with ``<|begin_of_text|>`` (id 128000), which survives left truncation, and padding uses
+``<|end_of_text|>`` (128001). Context and continuation are tokenized separately
+(``add_special_tokens=False``), as in the GPT-2 runs; :func:`flatten` counts how often that differs
+from tokenizing ``context + continuation`` jointly (a BPE merge across the boundary), reported per task
+as ``tokenization_boundary_mismatch`` (LAMBADA/HellaSwag continuations start with a space, so this should be ~0).
 
 Tasks and metrics (per reader, with 95% bootstrap CIs on the item-level headlines):
 
@@ -32,6 +39,11 @@ Usage::
     python -m specdec_af.analysis.benchmarks --out .../benchmarks/S1-ldm256-mu \\
       --ldm-checkpoint /scratch/biggs.s/specdec_af/outputs/ldm/S1-ldm256-mu/checkpoints/final.pt
     python -m specdec_af.analysis.benchmarks --out .../benchmarks/gpt2 --readers gpt2   # no checkpoint
+    SPECDEC_FAMILY=llama32_1b python -m specdec_af.analysis.benchmarks --out .../benchmarks/llama1b \\
+      --ldm-checkpoint .../ldm/L1B-dit-B/checkpoints/final.pt --wandb-project specdec-af   # readers llama / floor / dit
+
+Datasets are read from the HF datasets cache (``HF_DATASETS_CACHE`` / ``HF_HOME``); with
+``HF_DATASETS_OFFLINE=1`` nothing is fetched.
 """
 from __future__ import annotations
 
@@ -50,13 +62,19 @@ from torch import Tensor
 
 from specdec_af.analysis.stats import bootstrap_ci
 from specdec_af.analysis.substitution import DiTSampler, SubstitutionHooks, _json_safe
+from specdec_af.evaluate import load_frozen_lm
 from specdec_af.models.chunk_index import SLOT_OFFSETS, TERMINAL_BLOCK
+from specdec_af.models.family import SPEC
 from specdec_af.training.checkpoint import load_vae_checkpoint
 from specdec_af.utils.config import pick_device
 
-EOS_ID = 50256
+# Per-family special tokens (Llama-3: <|begin_of_text|> 128000, <|end_of_text|> 128001; GPT-2: no BOS).
+LLAMA = SPEC.name == "llama32_1b"
+EOS_ID = 128001 if LLAMA else 50256
+BOS_ID: int | None = 128000 if LLAMA else None
 MAX_LEN = 256
-READERS = ("gpt2", "floor", "dit")
+TEACHER = "llama" if LLAMA else "gpt2"  # the teacher reader's name (keys of the output JSON)
+READERS = (TEACHER, "floor", "dit")
 TASKS = ("lambada", "hellaswag", "mmlu")
 DATASETS = {"lambada": ("EleutherAI/lambada_openai", "default", "test"),
             "hellaswag": ("Rowan/hellaswag", None, "validation"),
@@ -119,14 +137,33 @@ def load_task(task: str, n: int | None, loader: Callable | None = None) -> tuple
 # Teacher-forced queries
 # ----------------------------------------------------------------------
 
-def build_queries(ctx_ids: list[int], cont_ids: list[int], max_len: int = MAX_LEN) -> list[tuple[list[int], int, int]]:
+def load_tokenizer(model_name: str | None = None):
+    """The family's tokenizer: GPT2TokenizerFast, or ``AutoTokenizer`` for Llama-3 (its tiktoken-style BPE)."""
+    name = model_name or SPEC.hf_name
+    if LLAMA:
+        from transformers import AutoTokenizer
+        return AutoTokenizer.from_pretrained(name)
+    from transformers import GPT2TokenizerFast
+    return GPT2TokenizerFast.from_pretrained(name)
+
+
+def build_queries(ctx_ids: list[int], cont_ids: list[int], max_len: int = MAX_LEN,
+                  bos_id: int | None = BOS_ID) -> list[tuple[list[int], int, int]]:
     """One ``(seq, pos, target)`` per continuation token: ``seq[pos + 1] == target`` and the reader
-    sees ``seq[:pos + 1]``. ``seq`` = (ctx + cont) left-truncated to ``max_len``; an empty context
-    gets an EOS prefix. Every query of a candidate shares one ``seq``."""
+    sees ``seq[:pos + 1]``. ``seq`` = (ctx + cont) left-truncated to ``max_len``; every query of a
+    candidate shares one ``seq``. Without a BOS (GPT-2) an empty context gets an EOS prefix; with
+    ``bos_id`` (Llama) ``seq[0]`` is always BOS: it is kept when truncating (the body keeps the last
+    ``max_len - 1`` tokens) and an empty context is just ``[BOS]``."""
     if not cont_ids:
         raise ValueError("empty continuation")
     if len(cont_ids) >= max_len:
         raise ValueError(f"continuation of {len(cont_ids)} tokens does not fit max_len={max_len}")
+    if bos_id is not None:
+        body = list(ctx_ids) + list(cont_ids)
+        cut = max(0, len(body) - (max_len - 1))
+        seq = [bos_id] + body[cut:]
+        start = 1 + len(ctx_ids) - cut  # index of cont[0] in seq
+        return [(seq, start + k - 1, t) for k, t in enumerate(cont_ids)]
     ctx_ids = ctx_ids or [EOS_ID]
     full = list(ctx_ids) + list(cont_ids)
     cut = max(0, len(full) - max_len)
@@ -135,14 +172,22 @@ def build_queries(ctx_ids: list[int], cont_ids: list[int], max_len: int = MAX_LE
     return [(seq, start + k - 1, t) for k, t in enumerate(cont_ids)]
 
 
-def flatten(items: list[dict], tokenizer, max_len: int) -> tuple[list[tuple[list[int], int, int]], list[list[list[int]]]]:
-    """All items → a flat query list and ``index[item][cand]`` = that candidate's query ids."""
+def flatten(items: list[dict], tokenizer, max_len: int, bos_id: int | None = BOS_ID,
+            stats: dict | None = None) -> tuple[list[tuple[list[int], int, int]], list[list[list[int]]]]:
+    """All items → a flat query list and ``index[item][cand]`` = that candidate's query ids.
+    ``stats`` (optional dict) receives ``n_candidates`` and ``boundary_mismatch``: the number of candidates whose
+    separately tokenized continuation differs from the tail of ``tokenize(context + candidate)``."""
     queries, index = [], []
     for it in items:
         ctx = tokenizer(it["context"], add_special_tokens=False)["input_ids"]
         per = []
         for cand in it["candidates"]:
-            qs = build_queries(ctx, tokenizer(cand, add_special_tokens=False)["input_ids"], max_len)
+            cont = tokenizer(cand, add_special_tokens=False)["input_ids"]
+            if stats is not None:
+                joint = tokenizer(it["context"] + cand, add_special_tokens=False)["input_ids"]
+                stats["n_candidates"] = stats.get("n_candidates", 0) + 1
+                stats["boundary_mismatch"] = stats.get("boundary_mismatch", 0) + int(joint != list(ctx) + list(cont))
+            qs = build_queries(ctx, cont, max_len, bos_id)
             per.append(list(range(len(queries), len(queries) + len(qs))))
             queries += qs
         index.append(per)
@@ -164,7 +209,7 @@ def score_queries(queries, model, *, readers=READERS, vae=None, chunk_norm=None,
                   device: torch.device = torch.device("cpu"), verbose: bool = True) -> dict[str, dict[str, Tensor]]:
     """Per reader: ``lp`` (log-prob of the target) and ``greedy`` (argmax token), each ``[N]``.
     Queries are batched in order of position (less padding); DiT noise is seeded by batch index."""
-    readers = tuple(dict.fromkeys(("gpt2", *readers)))
+    readers = tuple(dict.fromkeys((TEACHER, *readers)))
     if "floor" in readers and vae is None:
         raise ValueError("floor reader needs a VAE")
     if "dit" in readers and dit is None:
@@ -185,7 +230,7 @@ def score_queries(queries, model, *, readers=READERS, vae=None, chunk_norm=None,
             pos = torch.tensor([queries[i][1] for i in ids], device=device)
             tgt = torch.tensor([queries[i][2] for i in ids], device=device)
             clean = hooks.run(toks, pos, mode="passthrough", active=set())
-            logits = {"gpt2": clean["logits"]}
+            logits = {TEACHER: clean["logits"]}
             if "floor" in readers:
                 logits["floor"] = _terminal_logits(model, hooks.round_trip(clean["chunks"][:, TERMINAL_BLOCK],
                                                                            TERMINAL_BLOCK))
@@ -211,7 +256,7 @@ def score_queries(queries, model, *, readers=READERS, vae=None, chunk_norm=None,
 def _cand_stats(scores: dict, index: list[list[list[int]]], reader: str):
     """Per item, per candidate: summed and mean log-prob, all-greedy-correct, agrees with GPT-2."""
     lp, gr = scores[reader]["lp"], scores[reader]["greedy"]
-    tgt, gr_t = scores["_target"]["target"], scores["gpt2"]["greedy"]
+    tgt, gr_t = scores["_target"]["target"], scores[TEACHER]["greedy"]
     S, M, C, A = [], [], [], []
     for per in index:
         S.append([float(lp[q].sum()) for q in per])
@@ -229,7 +274,7 @@ def _with_ci(vals: dict[str, np.ndarray], seed: int) -> dict:
 
 def lambada_metrics(scores: dict, index, reader: str, *, seed: int = 0) -> dict:
     S, M, C, A = _cand_stats(scores, index, reader)
-    St, _, _, _ = _cand_stats(scores, index, "gpt2")
+    St, _, _, _ = _cand_stats(scores, index, TEACHER)
     n_tok = np.array([len(per[0]) for per in index])
     s = np.array([x[0] for x in S])
     vals = {"acc": np.array([c[0] for c in C], dtype=float), "gold_lp_total": s,
@@ -244,7 +289,7 @@ def lambada_metrics(scores: dict, index, reader: str, *, seed: int = 0) -> dict:
 def mc_metrics(scores: dict, index, items: list[dict], reader: str, *, seed: int = 0) -> dict:
     """Multiple choice by summed and by per-token-mean log-prob."""
     S, M, _, _ = _cand_stats(scores, index, reader)
-    St, Mt, _, _ = _cand_stats(scores, index, "gpt2")
+    St, Mt, _, _ = _cand_stats(scores, index, TEACHER)
     gold = np.array([it["gold"] for it in items])
     vals: dict[str, np.ndarray] = {}
     for tag, X, Xt in (("sum", S, St), ("mean", M, Mt)):
@@ -267,18 +312,17 @@ def run_benchmarks(out_dir: Path, *, tasks: dict[str, int | None], readers=READE
                    ldm_checkpoint: Path | None = None, ldm_steps: int = 50, ldm_cfg_w: float = 1.0,
                    ldm_weights: str = "ema", batch_size: int = 64, seed: int = 0,
                    device: torch.device = torch.device("cpu"), model=None, tokenizer=None,
-                   loader: Callable | None = None, model_name: str = "openai-community/gpt2") -> dict:
+                   loader: Callable | None = None, model_name: str | None = None) -> dict:
     """``tasks`` = {task: n items (None = all)}. ``loader`` is passed to :func:`load_task`
-    (tests inject in-memory rows). The VAE is the LDM's when ``ldm_checkpoint`` is given."""
-    readers = tuple(dict.fromkeys(("gpt2", *readers)))
+    (tests inject in-memory rows). The VAE is the LDM's when ``ldm_checkpoint`` is given.
+    ``model_name`` defaults to the active family's HF repo (GPT-2 / Llama-3.2-1B)."""
+    readers = tuple(dict.fromkeys((TEACHER, *readers)))
     if model is None:
-        from transformers import GPT2LMHeadModel
-        model = GPT2LMHeadModel.from_pretrained(model_name).to(device).eval()
+        model = load_frozen_lm(None, device, model_name=model_name)
     for p in model.parameters():
         p.requires_grad_(False)
     if tokenizer is None:
-        from transformers import GPT2TokenizerFast
-        tokenizer = GPT2TokenizerFast.from_pretrained(model_name)
+        tokenizer = load_tokenizer(model_name)
     dit = None
     if "dit" in readers:
         if ldm_checkpoint is None:
@@ -299,20 +343,26 @@ def run_benchmarks(out_dir: Path, *, tasks: dict[str, int | None], readers=READE
         vae, cn, space = loaded["vae"].eval(), loaded["chunk_norm"].to(device), loaded["mode"]
     max_len = min(MAX_LEN, dit.dit.cfg.n_positions) if dit is not None else MAX_LEN
 
-    res: dict = {"format": "lm_benchmarks_v1", "readers": list(readers), "max_len": max_len, "seed": seed,
+    bos_id = BOS_ID if BOS_ID is None else (getattr(tokenizer, "bos_token_id", None) or BOS_ID)
+    res: dict = {"format": "lm_benchmarks_v1", "family": SPEC.name, "teacher": TEACHER, "bos_id": bos_id,
+                 "readers": list(readers), "max_len": max_len, "seed": seed,
                  "vae_checkpoint": str(checkpoint) if checkpoint is not None else None,
                  "ldm_checkpoint": str(ldm_checkpoint) if ldm_checkpoint is not None else None,
                  "ldm": dit.describe() if dit is not None else None, "tasks": {}}
     t0 = time.time()
     for task, n in tasks.items():
         items, meta = load_task(task, n, loader)
-        queries, index = flatten(items, tokenizer, max_len)
-        print(f"{task}: {len(items)} items, {len(queries)} scored positions", flush=True)
+        tstats: dict = {}
+        queries, index = flatten(items, tokenizer, max_len, bos_id, stats=tstats)
+        print(f"{task}: {len(items)} items, {len(queries)} scored positions, "
+              f"{tstats.get('boundary_mismatch', 0)}/{tstats.get('n_candidates', 0)} candidates with a tokenization "
+              f"boundary mismatch", flush=True)
         scores = score_queries(queries, model, readers=readers, vae=vae, chunk_norm=cn, space=space, dit=dit,
                                batch_size=batch_size, max_len=max_len, device=device)
         fn = (lambda r: lambada_metrics(scores, index, r, seed=seed)) if task == "lambada" else \
              (lambda r: mc_metrics(scores, index, items, r, seed=seed))
-        res["tasks"][task] = {"dataset": meta, "n_positions": len(queries), "readers": {r: fn(r) for r in readers}}
+        res["tasks"][task] = {"dataset": meta, "n_positions": len(queries),
+                              "tokenization_boundary_mismatch": tstats, "readers": {r: fn(r) for r in readers}}
     res["wall_seconds"] = time.time() - t0
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "metrics.json").write_text(json.dumps(_json_safe(res), indent=2))
@@ -342,6 +392,16 @@ def write_summary(res: dict, out_dir: Path) -> Path:
     return p
 
 
+def log_benchmarks_wandb(res: dict, out_dir: Path, project: str | None) -> str | None:
+    """Per task and reader: the headline means (not the CIs) to W&B group ``eval``."""
+    from specdec_af.analysis.eval_results import log_eval_wandb
+    scalars = {t: {r: {k: v for k, v in m.items() if isinstance(v, (int, float))} for r, m in d["readers"].items()}
+               for t, d in res["tasks"].items()}
+    return log_eval_wandb(project, f"benchmarks/{Path(out_dir).name}", scalars, out_dir=out_dir, job_type="benchmarks",
+                          config={"family": res.get("family"), "readers": res["readers"], "max_len": res["max_len"],
+                                  "vae_checkpoint": res["vae_checkpoint"], "ldm_checkpoint": res["ldm_checkpoint"]})
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", type=Path, required=True)
@@ -357,6 +417,8 @@ def main() -> int:
     ap.add_argument("--mmlu-n", type=int, default=0, help="0 = off")
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--model-name", default=None, help="HF repo of the frozen LM (default: the family's)")
+    ap.add_argument("--wandb-project", default=None, help="log the summary metrics to W&B group 'eval' (off if unset)")
     ap.add_argument("--cpu", action="store_true")
     a = ap.parse_args()
     n = {"lambada": a.limit, "hellaswag": a.hellaswag_n, "mmlu": a.mmlu_n}
@@ -366,8 +428,9 @@ def main() -> int:
     res = run_benchmarks(a.out, tasks=tasks, readers=a.readers, checkpoint=a.checkpoint,
                          ldm_checkpoint=a.ldm_checkpoint, ldm_steps=a.ldm_steps, ldm_cfg_w=a.ldm_cfg_w,
                          ldm_weights=a.ldm_weights, batch_size=a.batch_size, seed=a.seed,
-                         device=pick_device(force_cpu=a.cpu))
+                         device=pick_device(force_cpu=a.cpu), model_name=a.model_name)
     print((a.out / "summary.txt").read_text(), flush=True)
+    log_benchmarks_wandb(res, a.out, a.wandb_project)
     print(f"wrote {a.out}  ({res['wall_seconds']:.0f}s)")
     return 0
 

@@ -1,5 +1,6 @@
 """A small latent-side vocabulary for atom cross-entropy (brief §6, E3): the class of the next token
-read out from a record's terminal slot (block 11 ``boundary_out`` → GPT-2 ``lm_head``, top-1).
+read out from a record's terminal slot (terminal block ``boundary_out`` → the frozen LM's ``lm_head``, top-1;
+the family — GPT-2 or Llama-3.2-1B — comes from ``SPECDEC_FAMILY``).
 
 Classes: weekday, month, number, punct, other. Defined on the decoded token string (stripped):
 weekday / month names (any case, abbreviations excluded), digit strings and number words, and strings
@@ -13,6 +14,7 @@ import torch
 from torch import Tensor
 
 from specdec_af.models.chunk_index import SLOT_OFFSETS, TERMINAL_BLOCK
+from specdec_af.models.family import SPEC
 
 CLASSES = ("weekday", "month", "number", "punct", "other")
 _WEEK = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
@@ -23,8 +25,9 @@ _NUMW = {"zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
 _PUNCT = set(string.punctuation) | {"“", "”", "‘", "’", "—", "–", "…"}
 
 
-def token_class_table(tokenizer, vocab_size: int = 50257) -> Tensor:
-    """``[vocab_size]`` long: class index of every GPT-2 token."""
+def token_class_table(tokenizer, vocab_size: int = SPEC.vocab_size) -> Tensor:
+    """``[vocab_size]`` long: class index of every token of the active family's vocabulary
+    (GPT-2: 50,257; Llama-3: 128,256, whose reserved special ids decode to ``other``)."""
     out = torch.full((vocab_size,), CLASSES.index("other"), dtype=torch.long)
     for i in range(vocab_size):
         s = tokenizer.decode([i]).strip()
@@ -42,7 +45,7 @@ def token_class_table(tokenizer, vocab_size: int = 50257) -> Tensor:
 
 @torch.no_grad()
 def terminal_class(vae, gpt2, z_raw: Tensor, table: Tensor, *, batch: int = 1024) -> Tensor:
-    """Raw-VAE-coordinate latents ``[B, 12, d]`` → next-token class ``[B]`` via the decoded terminal slot."""
+    """Raw-VAE-coordinate latents ``[B, n_layers, d]`` → next-token class ``[B]`` via the decoded terminal slot."""
     s0, s1 = SLOT_OFFSETS["boundary_out"]
     out = []
     for b0 in range(0, z_raw.shape[0], batch):

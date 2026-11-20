@@ -1,10 +1,11 @@
-"""rev-7 fidelity evaluation of the unconditional trace VAE.
+"""rev-7 fidelity evaluation of the unconditional trace VAE (GPT-2, or Llama-3.2-1B with
+``SPECDEC_FAMILY=llama32_1b``; the family fixes the block count, slots and readout dimension).
 
 Loads a checkpoint produced by ``specdec_af.training.train`` and evaluates it
 on fixed position sets of cache v2: ``val`` = the first ``n_positions``
 positions of the pinned val shards (identical across runs), ``train`` = the
 first ``n_positions`` positions of the train shards. Every position is
-evaluated as a **whole trace** (all 12 blocks), so cross-block metrics work.
+evaluated as a **whole trace** (all blocks), so cross-block metrics work.
 
 Conditions (z fed to the decoder, per block):
 
@@ -19,7 +20,7 @@ Metrics per (split, condition):
 
   1. Reconstruction per (block, slot) and per block: normalized MSE, relative
      error ‖Ĉ − C‖ / ‖C‖ (raw space), cosine (raw space). Padded slots are null.
-  2. Teacher agreement on the terminal slot (block 11 ``boundary_out``):
+  2. Teacher agreement on the terminal slot (terminal block ``boundary_out``):
      top-1 agreement with the teacher's argmax (from the real chunk), top-5
      overlap, KL(teacher ‖ recon), CE vs teacher argmax, prediction
      concentration. option_4 inverts ChunkNorm before ``lm_head``; option_d
@@ -28,7 +29,7 @@ Metrics per (split, condition):
      reconstructed traces, alongside the real-data fp16 floor.
   4. Latent statistics (per split, from the encoder): per-block ‖μ‖, mean
      logvar, KL, active units (Var_x E[z|x] > 0.01; Burda et al. 2016),
-     aggregate-posterior covariance eigen-spectrum, 12×12 cross-block |corr| of μ.
+     aggregate-posterior covariance eigen-spectrum, blocks × blocks cross-block |corr| of μ.
 
 Outputs under ``--out``: ``metrics.json``, ``summary.txt``,
 ``per_block_recon.png``, ``consistency.png``, ``latent_spectra.png``,
@@ -60,12 +61,15 @@ from specdec_af.analysis.consistency import (
     CROSS_IDENTITIES,
     INTRA_IDENTITIES,
     GPT2Weights,
+    LlamaWeights,
+    load_consistency_weights,
     summarize_consistency,
     trace_consistency,
 )
 from specdec_af.data.dataset import PositionSet, read_split
 from specdec_af.models.chunk_index import N_LAYERS_DEFAULT, SLOT_NAMES, SLOT_OFFSETS, TERMINAL_BLOCK
 from specdec_af.models.chunk_norm import ChunkNorm, build_mask
+from specdec_af.models.family import SPEC, assert_family
 from specdec_af.training.checkpoint import load_vae_checkpoint
 from specdec_af.training.losses import Mode
 from specdec_af.training.train import expand_env, pick_device
@@ -76,6 +80,31 @@ ALL_CONDITIONS: tuple[Condition, ...] = ("qz_mean", "qz_sample", "prior", "wrong
 CONDITION_COLORS = {"qz_mean": "tab:green", "qz_sample": "tab:olive",
                     "prior": "tab:blue", "wrong_z": "tab:purple"}
 AU_THRESHOLD = 0.01
+_VOCAB_CHUNK = 64   # rows per slice of the vocab-sized softmaxes when the vocab is Llama's 128k
+
+
+def load_frozen_lm(cfg: dict | None = None, device="cpu", *, model_name: str | None = None,
+                   dtype: torch.dtype = torch.float32):
+    """Frozen eval-mode LM of the active family on ``device`` (``requires_grad`` off).
+
+    ``cfg`` is the loaded YAML (``model.name`` picks the HF repo; default = the family's ``hf_name``).
+    GPT-2 → :func:`specdec_af.data.stream.load_frozen_gpt2`; Llama → ``load_frozen_llama(name, dtype)``
+    from the same module (``dtype`` is ignored for GPT-2, which is always fp32).
+    """
+    name = model_name or ((cfg or {}).get("model") or {}).get("name") or SPEC.hf_name
+    if SPEC.name == "llama32_1b":
+        from specdec_af.data import stream
+        if hasattr(stream, "load_frozen_llama"):
+            m = stream.load_frozen_llama(name, dtype)
+        else:  # data package not merged yet: same contract
+            from transformers import LlamaForCausalLM
+            m = LlamaForCausalLM.from_pretrained(name, torch_dtype=dtype)
+        m = m.to(device).eval()
+        for p in m.parameters():
+            p.requires_grad_(False)
+        return m
+    from specdec_af.data.stream import load_frozen_gpt2
+    return load_frozen_gpt2(name, device)
 
 
 # ----------------------------------------------------------------------
@@ -181,7 +210,18 @@ class _ReconAcc:
 
 
 def _downstream_metrics(student_logits: Tensor, teacher_logits: Tensor) -> dict[str, Tensor]:
-    """Per-item teacher-vs-student terminal-slot metrics (no reduction)."""
+    """Per-item teacher-vs-student terminal-slot metrics (no reduction). Rows are processed in slices
+    of ``_VOCAB_CHUNK`` when the vocab is large (Llama's 128k: the float64 softmaxes are ~1 MB/row each);
+    rows are independent, so the result is identical to one pass."""
+    n = student_logits.shape[0]
+    if student_logits.shape[-1] <= 100_000 or n <= _VOCAB_CHUNK:
+        return _downstream_block(student_logits, teacher_logits)
+    parts = [_downstream_block(student_logits[s:s + _VOCAB_CHUNK], teacher_logits[s:s + _VOCAB_CHUNK])
+             for s in range(0, n, _VOCAB_CHUNK)]
+    return {k: torch.cat([p[k] for p in parts]) for k in parts[0]}
+
+
+def _downstream_block(student_logits: Tensor, teacher_logits: Tensor) -> dict[str, Tensor]:
     t_top5 = teacher_logits.topk(5, dim=-1).indices
     s_top5 = student_logits.topk(5, dim=-1).indices
     t_arg = t_top5[:, 0]
@@ -237,12 +277,14 @@ def latent_stats(mu: Tensor, logvar: Tensor) -> dict:
         cov_mu = torch.cov(mu[:, b].T) if N > 1 else torch.zeros(d, d, dtype=torch.float64)
         agg = cov_mu + torch.diag(logvar[:, b].exp().mean(0))  # aggregate posterior covariance
         spectra.append(torch.linalg.eigvalsh(agg).flip(0).tolist())
-    corr = torch.corrcoef(mu.reshape(N, J * d).T).abs().nan_to_num(0.0).reshape(J, d, J, d)
+    # |corr| blockwise (J·d can be 8k+ for Llama: never materialize the full (J·d)² matrix).
+    zs = (mu - mu.mean(0)) / mu.std(0, unbiased=True).clamp_min(1e-300) if N > 1 else torch.zeros_like(mu)
+    zs = torch.where(mu.std(0, unbiased=True) > 0, zs, torch.zeros_like(zs)) if N > 1 else zs  # constant dim → 0
     cross = torch.zeros(J, J, dtype=torch.float64)
     off = ~torch.eye(d, dtype=torch.bool)
     for a in range(J):
         for b in range(J):
-            blk = corr[a, :, b, :]
+            blk = (zs[:, a].T @ zs[:, b] / max(N - 1, 1)).abs().nan_to_num(0.0)
             cross[a, b] = blk[off].mean() if a == b else blk.mean()
     return {
         "n_positions": N,
@@ -281,7 +323,7 @@ def evaluate_positions(
     ds: PositionSet,
     *,
     mode: Mode,
-    weights: GPT2Weights | None,
+    weights: GPT2Weights | LlamaWeights | None,
     lm_head,
     conditions: Iterable[Condition],
     device,
@@ -353,20 +395,17 @@ def evaluate_checkpoint(
     skip_consistency: bool = False,
     pos_batch: int = 256,
     micro_batch_size: int | None = None,
-    model_name: str = "openai-community/gpt2",
+    model_name: str | None = None,
 ) -> dict:
     loaded = load_vae_checkpoint(checkpoint_path, device=device)
     vae, chunk_norm, mode = loaded["vae"], loaded["chunk_norm"], loaded["mode"]
 
     lm_head, weights = None, None
     if not (skip_lm_head and skip_consistency):
-        from transformers import GPT2LMHeadModel  # lazy
-        print("loading frozen GPT-2 (lm_head + consistency weights)…", flush=True)
-        gpt2 = GPT2LMHeadModel.from_pretrained(model_name).to(device).eval()
-        for p in gpt2.parameters():
-            p.requires_grad_(False)
-        lm_head = None if skip_lm_head else gpt2.lm_head
-        weights = None if skip_consistency else GPT2Weights.from_model(gpt2, device=device)
+        print(f"loading frozen {SPEC.name} (lm_head + consistency weights)…", flush=True)
+        lm = load_frozen_lm(None, device, model_name=model_name)
+        lm_head = None if skip_lm_head else lm.lm_head
+        weights = None if skip_consistency else load_consistency_weights(lm, device=device)
 
     train_shards, val_shard_list = read_split(cache_dir, val_shards)
     split_map = {"train": train_shards, "val": val_shard_list}
@@ -560,12 +599,14 @@ def main() -> int:
     p.add_argument("--skip-lm-head", action="store_true", help="omit teacher-agreement metrics")
     p.add_argument("--skip-consistency", action="store_true", help="omit weight-consistency metrics")
     p.add_argument("--wandb-project", default=None,
-                   help="scale-1: send post/vae/* to the training run (default: $WANDB_PROJECT; 'none' = off)")
+                   help="scale-1: send post/vae/* to the training run (default: $WANDB_PROJECT; 'none' = off); "
+                        "when given, the summary also goes to W&B group 'eval' as its own run")
     p.add_argument("--tag", default="vae", help="scale-1: W&B key prefix post/<tag> (e.g. vae_ood)")
     p.add_argument("--cpu", action="store_true")
     args = p.parse_args()
 
     cfg = load_config(args.config)
+    assert_family((cfg.get("model") or {}).get("family"))
     cache_dir = Path(args.cache_dir or expand_env(cfg["paths"]["cache_dir"]))
     n_positions = args.n_positions or cfg["cache_v2"]["val_positions"]
     device = pick_device(force_cpu=args.cpu)
@@ -596,6 +637,10 @@ def main() -> int:
                       out_dir=out_dir, project=args.wandb_project)
     if url:
         print(f"wandb: post/{args.tag}/* → {url}", flush=True)
+    from specdec_af.analysis.eval_results import log_eval_wandb
+    log_eval_wandb(args.wandb_project, f"vae_eval/{Path(args.checkpoint).parent.parent.name}/{args.tag}", scalars,
+                   out_dir=out_dir, config={"checkpoint": str(args.checkpoint), "family": SPEC.name,
+                                            "n_positions": n_positions, "seed": args.seed}, job_type="vae_eval")
     return 0
 
 

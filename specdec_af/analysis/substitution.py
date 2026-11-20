@@ -1,6 +1,11 @@
-"""Block-substitution study: does the VAE round trip lose what GPT-2 needs downstream?
+"""Block-substitution study: does the VAE round trip lose what the frozen LM needs downstream?
 
-For one sampled position ``p`` per forward, run the real GPT-2 on ``seq[:p+1]``
+Family-aware: GPT-2 (default) or Llama-3.2-1B (``SPECDEC_FAMILY=llama32_1b``: 16 blocks, hooks on
+``model.model.layers[l]``, ``attn_proj_out`` = ``o_proj``, ``mlp_proj_out`` = ``down_proj``, final RMSNorm
+``model.model.norm``; the layer output may be a tensor or a tuple depending on the transformers version,
+both are handled). On Llama the final logits are read only at each item's position (no ``[B, T, 128k]``).
+
+For one sampled position ``p`` per forward, run the real LM on ``seq[:p+1]``
 and, at the *active* blocks, replace the block's output at ``p`` with
 
     r_b + attn_proj' + mlp_proj'
@@ -16,7 +21,7 @@ the primes depend on the mode:
   - ``dit``      : the block's chunk decoded from a DiT sample conditioned on the prompt
                    ``x_{≤p}`` (suffix m = W−1), i.e. what the generator produces for p
 
-Blocks after the last active block are computed by GPT-2 itself, so the run
+Blocks after the last active block are computed by the LM itself, so the run
 measures how a block's reconstruction error propagates. Positions < ``p`` are
 untouched, and the logits at ``p`` depend only on positions ≤ ``p``, so each
 measurement is exact.
@@ -32,7 +37,7 @@ readout is the LDM suite's decoded head).
 
 Metrics against ``clean``, at ``p``, for every measured block ``l``:
 per-slot relative error / cosine of the chunk, residual-stream relative error /
-cosine, logit lens (``ln_f`` + ``lm_head`` on the block's output residual) KL,
+cosine, logit lens (final norm + ``lm_head`` on the block's output residual) KL,
 TV and top-1 agreement, lens CE on the real next token and its Δ vs clean; and on
 the final logits KL, top-1, top-5, acceptance α = Σ min(p, q), true next-token top-1,
 CE on the real next token, ΔCE, perplexity ``exp(mean CE)`` and Δppl / ppl ratio vs
@@ -70,15 +75,17 @@ from torch import Tensor
 
 from specdec_af.analysis.stats import bootstrap_ci
 from specdec_af.data.dataset import PositionSet, read_split
-from specdec_af.evaluate import _downstream_metrics
-from specdec_af.models.chunk_index import D_CHUNK, N_LAYERS_DEFAULT, SLOT_NAMES, SLOT_OFFSETS, TERMINAL_BLOCK
+from specdec_af.evaluate import _downstream_metrics, load_frozen_lm
+from specdec_af.models.chunk_index import D_CHUNK, N_LAYERS_DEFAULT, SLOT_NAMES, SLOT_OFFSETS
 from specdec_af.models.chunk_norm import ChunkNorm, build_mask
+from specdec_af.models.family import SPEC, assert_family
 from specdec_af.models.hooks import HOOK_NAMES_PER_BLOCK
 from specdec_af.training.checkpoint import load_vae_checkpoint
 from specdec_af.training.train import expand_env, pick_device
 from specdec_af.utils.config import load_config
 
-J = N_LAYERS_DEFAULT
+LLAMA = SPEC.name == "llama32_1b"
+J = N_LAYERS_DEFAULT  # 12 (GPT-2) / 16 (Llama); per-model code uses ``hooks.n_layers``
 MODES = ("vae", "identity", "meanabl", "noise")
 CONTRIB_SLOTS = ("attn_proj_out", "mlp_proj_out")
 OPEN_LOOP = ("stack_open", "dit_stack_open")
@@ -126,6 +133,38 @@ def slot_loss(rec: Tensor, chunk: Tensor, lw: Tensor) -> Tensor:
     return torch.stack(out, -1)
 
 
+def _inner(model):
+    """The module holding the blocks and the final norm (``model.model`` for Llama, ``model.transformer`` for GPT-2)."""
+    return model.model if hasattr(model, "model") else model.transformer
+
+
+def _blocks(model):
+    inner = _inner(model)
+    return inner.layers if hasattr(inner, "layers") else inner.h
+
+
+def _final_norm(model):
+    inner = _inner(model)
+    return inner.norm if hasattr(inner, "norm") else inner.ln_f
+
+
+def _d_model(model) -> int:
+    c = model.config
+    return int(getattr(c, "hidden_size", None) or c.n_embd)
+
+
+def _block_modules(model, l: int) -> dict:
+    """``{hook name: module}`` of block ``l`` in the canonical order of ``HOOK_NAMES_PER_BLOCK``."""
+    b = _blocks(model)[l]
+    if hasattr(b, "self_attn"):  # Llama
+        a, m = b.self_attn, b.mlp
+        return {"ln_1_out": b.input_layernorm, "q_out": a.q_proj, "k_out": a.k_proj, "v_out": a.v_proj,
+                "attn_proj_out": a.o_proj, "ln_2_out": b.post_attention_layernorm,
+                "gate_out": m.gate_proj, "up_out": m.up_proj, "mlp_proj_out": m.down_proj}
+    return {"ln_1_out": b.ln_1, "c_attn_out": b.attn.c_attn, "attn_proj_out": b.attn.c_proj, "ln_2_out": b.ln_2,
+            "c_fc_out": b.mlp.c_fc, "mlp_proj_out": b.mlp.c_proj}
+
+
 def _rows(t: Tensor, pos: Tensor) -> Tensor:
     """``t [B, T, D]`` → ``[B, D]`` at each item's own position."""
     return t[torch.arange(t.shape[0], device=t.device), pos]
@@ -136,8 +175,8 @@ class SubstitutionHooks:
     each item's position ``pos[i]`` and splice replacements in at active blocks.
 
     Set ``mode``, ``active`` and ``pos`` before each forward; read ``chunks``
-    ``[B, J, D_CHUNK]`` (the live chunks GPT-2 computed, padded slots zero) and
-    ``resid`` ``[B, J + 1, 768]`` (``resid[:, l]`` = input to block l; ``resid[:, J]``
+    ``[B, J, D_CHUNK]`` (the live chunks the LM computed, padded slots zero) and
+    ``resid`` ``[B, J + 1, d_model]`` (``resid[:, l]`` = input to block l; ``resid[:, J]``
     = final residual) afterwards. ``recon_err`` holds, for vae / noise / dit blocks, the
     per-slot norm of the replacement error ``[B, 2]`` (attn, mlp), and ``recon_slot`` the
     σ-weighted MSE per slot of the replacement chunk ``[B, n_slots]``. ``dit`` mode reads
@@ -151,18 +190,15 @@ class SubstitutionHooks:
         self.seed = seed
         self.mode, self.active, self.pos = "passthrough", set(), None
         self.dit_chunks: Tensor | None = None
-        self.n_layers = len(model.transformer.h)
+        self.n_layers = len(_blocks(model))
         self._handles = []
         self._slots: dict[tuple[int, str], Tensor] = {}
         self._register()
 
     # -- registration -------------------------------------------------------
     def _register(self) -> None:
-        tr = self.model.transformer
-        for l, block in enumerate(tr.h):
-            mods = {"ln_1_out": block.ln_1, "c_attn_out": block.attn.c_attn,
-                    "attn_proj_out": block.attn.c_proj, "ln_2_out": block.ln_2,
-                    "c_fc_out": block.mlp.c_fc, "mlp_proj_out": block.mlp.c_proj}
+        for l, block in enumerate(_blocks(self.model)):
+            mods = _block_modules(self.model, l)
             assert tuple(mods) == HOOK_NAMES_PER_BLOCK
             for name, mod in mods.items():
                 self._handles.append(mod.register_forward_hook(self._store(l, name)))
@@ -206,16 +242,20 @@ class SubstitutionHooks:
     def _live_chunk(self, l: int, r_in: Tensor) -> Tensor:
         B = r_in.shape[0]
         c = torch.zeros(B, D_CHUNK, device=r_in.device)
-        for name in HOOK_NAMES_PER_BLOCK:
-            s, e = SLOT_OFFSETS[name]
-            c[:, s:e] = self._slots[(l, name)]
+        for slot in SLOT_NAMES:
+            if slot in ("boundary_in", "boundary_out"):
+                continue
+            s, e = SLOT_OFFSETS[slot]
+            srcs = SPEC.sources(slot)  # Llama qkv_out = q_out || k_out || v_out
+            c[:, s:e] = (self._slots[(l, srcs[0])] if len(srcs) == 1
+                         else torch.cat([self._slots[(l, h)] for h in srcs], -1))
         if l == 0:
             s, e = SLOT_OFFSETS["boundary_in"]
             c[:, s:e] = r_in  # embed_out = input residual of block 0
         if l == self.n_layers - 1:
             s, e = SLOT_OFFSETS["boundary_out"]
             a, m = self._slots[(l, "attn_proj_out")], self._slots[(l, "mlp_proj_out")]
-            c[:, s:e] = self.model.transformer.ln_f(r_in + a + m)
+            c[:, s:e] = _final_norm(self.model)(r_in + a + m)
         return c
 
     @torch.no_grad()
@@ -268,12 +308,17 @@ class SubstitutionHooks:
         dev = tokens.device
         self.mode, self.active, self.pos = mode, set(active), pos.to(dev)
         self.chunks = torch.zeros(B, self.n_layers, D_CHUNK, device=dev)
-        self.resid = torch.zeros(B, self.n_layers + 1, self.model.config.n_embd, device=dev)
+        self.resid = torch.zeros(B, self.n_layers + 1, _d_model(self.model), device=dev)
         self.recon_err = torch.full((B, self.n_layers, 2), float("nan"), device=dev)
         self.recon_slot = torch.full((B, self.n_layers, len(SLOT_NAMES)), float("nan"), device=dev)
         T = int(pos.max()) + 1
-        logits = self.model(input_ids=tokens[:, :T]).logits
-        return {"logits": _rows(logits, self.pos).float(), "chunks": self.chunks,
+        if LLAMA:  # logits only at each item's position: [B, T, 128k] would be GBs
+            hs = self.model.model(input_ids=tokens[:, :T]).last_hidden_state
+            logits = self.model.lm_head(_rows(hs, self.pos))
+            rows = logits.float()
+        else:
+            rows = _rows(self.model(input_ids=tokens[:, :T]).logits, self.pos).float()
+        return {"logits": rows, "chunks": self.chunks,
                 "resid": self.resid, "recon_err": self.recon_err, "recon_slot": self.recon_slot}
 
 
@@ -296,10 +341,9 @@ def open_loop(hooks: SubstitutionHooks, clean_chunks: Tensor, dec: Tensor | None
     resid[:, 0] = dec[:, 0, s0:e0]
     for l in range(L):
         resid[:, l + 1] = resid[:, l] + dec[:, l, sa:ea] + dec[:, l, sm:em]
-    tr = hooks.model.transformer
-    logits = hooks.model.lm_head(tr.ln_f(resid[:, L]))
+    logits = hooks.model.lm_head(_final_norm(hooks.model)(resid[:, L]))
     s7, e7 = SLOT_OFFSETS["boundary_out"]
-    terminal_logits = hooks.model.lm_head(dec[:, TERMINAL_BLOCK, s7:e7])
+    terminal_logits = hooks.model.lm_head(dec[:, L - 1, s7:e7])  # terminal block = the last of the model's blocks
     return {"logits": logits.float(), "chunks": dec, "resid": resid,
             "terminal_logits": terminal_logits.float(), "recon_slot": recon_slot}
 
@@ -316,12 +360,23 @@ def _cos(a: Tensor, b: Tensor) -> Tensor:
     return F.cosine_similarity(a, b, dim=-1)
 
 
+_LENS_ITEMS = 4  # batch items per slice of the lens when the vocab is 128k (4 x 16 x 128k x 4 B = 33 MB / tensor)
+
+
 def _lens_metrics(model, r: Tensor, r_clean: Tensor, next_tok: Tensor, has_next: Tensor) -> dict[str, Tensor]:
-    """Logit lens at every block output: ``r [B, J, 768]`` → KL / TV / top-1 vs clean and
-    CE / ΔCE on the real next token, ``[B, J]``."""
-    tr = model.transformer
-    lp = F.log_softmax(model.lm_head(tr.ln_f(r)).float(), -1)
-    lq = F.log_softmax(model.lm_head(tr.ln_f(r_clean)).float(), -1)
+    """Logit lens at every block output: ``r [B, J, d_model]`` → KL / TV / top-1 vs clean and
+    CE / ΔCE on the real next token, ``[B, J]``. Sliced over batch items for large vocabularies."""
+    B = r.shape[0]
+    step = _LENS_ITEMS if model.config.vocab_size > 100_000 else max(B, 1)
+    parts = [_lens_block(model, r[s:s + step], r_clean[s:s + step], next_tok[s:s + step], has_next[s:s + step])
+             for s in range(0, B, step)]
+    return {k: torch.cat([p[k] for p in parts]) for k in parts[0]}
+
+
+def _lens_block(model, r: Tensor, r_clean: Tensor, next_tok: Tensor, has_next: Tensor) -> dict[str, Tensor]:
+    norm, dt = _final_norm(model), model.lm_head.weight.dtype
+    lp = F.log_softmax(model.lm_head(norm(r.to(dt))).float(), -1)
+    lq = F.log_softmax(model.lm_head(norm(r_clean.to(dt))).float(), -1)
     pc, ps = lq.exp(), lp.exp()
     idx = next_tok[:, None, None].expand(-1, r.shape[1], 1)
     ce, ce_clean = -lp.gather(-1, idx).squeeze(-1), -lq.gather(-1, idx).squeeze(-1)
@@ -339,7 +394,7 @@ def _true_top1(logits: Tensor, next_tok: Tensor, has_next: Tensor) -> Tensor:
 
 def per_item_metrics(model, out: dict, clean: dict, next_tok: Tensor, has_next: Tensor) -> dict[str, Tensor]:
     """All per-position metrics of one condition vs clean (no reduction)."""
-    mask = build_mask(J).to(out["chunks"].device)  # [J, D] bool
+    mask = build_mask(out["chunks"].shape[1]).to(out["chunks"].device)  # [J, D] bool
     slot_rel = torch.full(out["chunks"].shape[:2] + (len(SLOT_NAMES),), float("nan"), device=mask.device)
     slot_cos = slot_rel.clone()
     for k, name in enumerate(SLOT_NAMES):
@@ -410,13 +465,14 @@ def summarize(cat: dict[str, Tensor], *, seed: int = 0) -> dict:
 # Block means (meanabl anchor)
 # ----------------------------------------------------------------------
 
-def block_means(train_shards: list[Path], *, n_positions: int, out_path: Path, batch: int = 512) -> dict[str, Tensor]:
+def block_means(train_shards: list[Path], *, n_positions: int, out_path: Path, batch: int = 512,
+                n_layers: int = J) -> dict[str, Tensor]:
     """Per-block mean of attn_proj_out and mlp_proj_out over the first train positions.
     Cached to ``out_path``; an existing file is loaded, never overwritten."""
     if out_path.exists():
         return torch.load(out_path, map_location="cpu")
     ds = PositionSet(train_shards, max_positions=n_positions)
-    sums = {k: torch.zeros(J, SLOT_OFFSETS[k][1] - SLOT_OFFSETS[k][0], dtype=torch.float64) for k in CONTRIB_SLOTS}
+    sums = {k: torch.zeros(n_layers, SLOT_OFFSETS[k][1] - SLOT_OFFSETS[k][0], dtype=torch.float64) for k in CONTRIB_SLOTS}
     for s in range(0, ds.n_positions, batch):
         tr = ds.trace(s, min(s + batch, ds.n_positions))
         for k in CONTRIB_SLOTS:
@@ -474,15 +530,13 @@ class DiTSampler:
 def run_substitution(
     checkpoint: Path | None, cache_dir: Path, out_dir: Path, *, n_positions: int, device: torch.device,
     conditions: list[str] | None = None, batch_size: int = 32, n_mean_positions: int = 10000,
-    dump_residuals: bool = False, seed: int = 0, model_name: str = "openai-community/gpt2",
+    dump_residuals: bool = False, seed: int = 0, model_name: str | None = None,
     val_shards: int | None = None, model=None, split: str = "val", ldm_checkpoint: Path | None = None,
     ldm_steps: int = 50, ldm_cfg_w: float = 1.0, ldm_weights: str = "ema",
 ) -> dict:
     """``split``: ``val`` (the pinned val shards) or ``train`` (the cache's train slice).
     ``ldm_checkpoint`` adds the ``dit_*`` conditions; the VAE is then the one the LDM was
     trained on (``checkpoint`` may be omitted, and must match if given)."""
-    from transformers import GPT2LMHeadModel  # lazy
-
     if split not in ("val", "train"):
         raise ValueError(f"split must be val or train, got {split!r}")
     dit = None
@@ -495,6 +549,8 @@ def run_substitution(
             raise ValueError(f"LDM was trained on {dit.vae_checkpoint}, not {checkpoint}")
     if checkpoint is None:
         raise ValueError("need a VAE checkpoint or an LDM checkpoint")
+    if not LLAMA and model is not None and len(_blocks(model)) != J:
+        raise ValueError("model block count does not match the active family")
     conditions = conditions or all_conditions(dit=dit is not None)
     if dit is None and any(c.startswith("dit_") for c in conditions):
         raise ValueError("dit_* conditions need ldm_checkpoint")
@@ -502,7 +558,7 @@ def run_substitution(
     vae, cn, space = loaded["vae"], loaded["chunk_norm"].to(device), loaded["mode"]
     vae.eval()
     if model is None:
-        model = GPT2LMHeadModel.from_pretrained(model_name).to(device).eval()
+        model = load_frozen_lm(None, device, model_name=model_name)
     for p in model.parameters():
         p.requires_grad_(False)
 
@@ -511,9 +567,11 @@ def run_substitution(
     if any(c.startswith("meanabl") for c in conditions):
         means = {k: v.to(device) for k, v in
                  block_means(train_shards, n_positions=n_mean_positions,
-                             out_path=out_dir / "block_means.pt").items() if k in CONTRIB_SLOTS}
+                             out_path=out_dir / "block_means.pt", n_layers=len(_blocks(model))).items()
+                 if k in CONTRIB_SLOTS}
     ds = PositionSet(val_list if split == "val" else train_shards, max_positions=n_positions)
     hooks = SubstitutionHooks(model, vae, cn, space, block_means=means, seed=seed)
+    nl = hooks.n_layers
     accs = {c: _Acc() for c in conditions}
     dumps: dict[str, list[Tensor]] = {}
     live_vs_cache = []
@@ -537,7 +595,7 @@ def run_substitution(
                 elif c == "dit_stack_open":
                     out = open_loop(hooks, clean["chunks"], dec=hooks.dit_chunks)
                 else:
-                    mode, active = parse_condition(c)
+                    mode, active = parse_condition(c, nl)
                     out = hooks.run(tokens, pos, mode=mode, active=active)
                 m = per_item_metrics(model, out, clean, next_tok, has_next)
                 for k in ("recon_err", "recon_slot"):
@@ -555,7 +613,7 @@ def run_substitution(
     cats = {c: a.cat() for c, a in accs.items()}
     res = {
         "format": "rev7_substitution", "checkpoint": str(checkpoint), "cache_dir": str(cache_dir),
-        "mode": space, "step": loaded["step"], "split": split, "n_positions": ds.n_positions, "seed": seed,
+        "mode": space, "step": loaded["step"], "split": split, "family": SPEC.name, "n_layers": nl, "n_positions": ds.n_positions, "seed": seed,
         "shards": ds.shards_loaded, "conditions": {c: summarize(v, seed=seed) for c, v in cats.items()},
         "live_vs_cache_rel_err_max": float(torch.cat(live_vs_cache).max()),
         "wall_seconds": time.time() - t0,
@@ -566,7 +624,7 @@ def run_substitution(
     ppl_clean = math.exp(ce_clean)
     for c in res["conditions"].values():  # Δppl vs the unperturbed model on the same positions
         c["dppl"], c["ppl_ratio"] = c["ppl"] - ppl_clean, c["ppl"] / ppl_clean
-    for b in range(J):
+    for b in range(nl):
         anchor = res["conditions"].get(f"meanabl_{b}", {}).get("ce")
         if anchor is None or anchor == ce_clean:
             continue
@@ -583,7 +641,7 @@ def run_substitution(
         rd = out_dir / "residuals"
         rd.mkdir(exist_ok=True)
         for c, parts in dumps.items():
-            np.save(rd / f"{c}.npy", torch.cat(parts).numpy())  # [N, J + 1, 768]: resid_pre_0..11, final
+            np.save(rd / f"{c}.npy", torch.cat(parts).numpy())  # [N, J + 1, d_model]: resid_pre_0..J-1, final
     return res
 
 
@@ -591,16 +649,21 @@ def run_substitution(
 # Reporting
 # ----------------------------------------------------------------------
 
+def _n_layers(res: dict) -> int:
+    return len(res["conditions"]["clean"]["resid_rel"])
+
+
 def write_summary(res: dict, out_dir: Path) -> Path:
     C = res["conditions"]
-    lines = [f"rev-7 block substitution — {res['checkpoint']}",
+    J = _n_layers(res)
+    lines = [f"rev-7 block substitution ({res.get('family', 'gpt2')}) — {res['checkpoint']}",
              f"mode={res['mode']}  step={res['step']}  split={res.get('split', 'val')}  positions={res['n_positions']}  "
              f"live-vs-cache max rel err={res['live_vs_cache_rel_err_max']:.2e}"]
     if "ldm" in res:
         lines.append(f"LDM {res['ldm_checkpoint']}  {res['ldm']}")
     lines.append("")
     hdr = (f"{'cond':<15}{'final_kl':>10}{'accept':>9}{'top1':>8}{'true1':>8}{'dCE':>9}{'ppl':>9}{'dppl':>9}"
-           f"{'frac_rec':>10}{'resid_rel@11':>14}")
+           f"{'frac_rec':>10}{f'resid_rel@{J - 1}':>14}")
     lines.append(hdr)
 
     def row(c: str) -> str:
@@ -633,7 +696,7 @@ _STACK_LABELS = {"stack_closed": "closed: VAE at every block",
                  "stack_open": "open: decoded trace",
                  "dit_stack": "DiT writes, real embedding",
                  "dit_stack_open": "open: DiT trace"}
-_STACK_NOTE = ("Bottom row, all 12 blocks substituted (own colour scale). closed: each block runs on the already-perturbed "
+_STACK_NOTE = ("Bottom row, all blocks substituted (own colour scale). closed: each block runs on the already-perturbed "
                "residual and its live chunk is round-tripped again, so errors compound. open: no GPT-2 compute; residual = "
                "decoded embedding + Σ decoded attn/mlp writes. DiT writes, real embedding: the same sum on the real embedding.")
 
@@ -643,6 +706,7 @@ def _split_grid(res: dict, key: str, mode: str) -> tuple[np.ndarray, np.ndarray,
     column l = measured block; l < b is exactly clean and left blank), and the all-block
     conditions as separate rows."""
     C = res["conditions"]
+    J = _n_layers(res)
     sq = np.full((J, J), np.nan)
     for b in range(J):
         if f"{mode}_{b}" in C:
@@ -677,6 +741,7 @@ def _plot_split(res: dict, out_dir: Path, key: str, fname: str, title: str, *, t
     """Square single-block grids (shared scale across modes) above the all-block rows (their own
     shared scale), so the compounding stack conditions don't wash out the single-block signal."""
     modes = _grid_modes(res)
+    J = _n_layers(res)
     data = {m: _split_grid(res, key, m) for m in modes}
     data = {m: (transform(sq), transform(st), n) for m, (sq, st, n) in data.items()}
     n_sq = norm(_finite([d[0] for d in data.values()]))
@@ -703,7 +768,7 @@ def _plot_split(res: dict, out_dir: Path, key: str, fname: str, title: str, *, t
         _annotate(ax2, st, im_st, fmt)
         ax2.set_xticks(range(J), [str(l) for l in range(J)], fontsize=8)
         ax2.set_yticks(range(len(names)), [_STACK_LABELS.get(c, c) for c in names], fontsize=8)
-        ax2.set_title(f"{m}: all 12 blocks substituted", fontsize=10)
+        ax2.set_title(f"{m}: all {J} blocks substituted", fontsize=10)
     fig.colorbar(im_sq, cax=fig.add_subplot(gs[0, -1]))
     if im_st is not None:
         fig.colorbar(im_st, cax=fig.add_subplot(gs[1, -1]))
@@ -725,6 +790,7 @@ def _sym(v: np.ndarray) -> float:
 
 def plot_all(res: dict, out_dir: Path) -> list[Path]:
     C = res["conditions"]
+    J = _n_layers(res)
     lin = matplotlib.colors.Normalize
     paths = [
         _plot_split(res, out_dir, "resid_rel", "grid_resid_rel.png", "log10 residual-stream relative error vs clean",
@@ -799,7 +865,7 @@ def plot_all(res: dict, out_dir: Path) -> list[Path]:
     plt.close(fig)
     paths.append(p)
 
-    # Under the all-block conditions GPT-2 still computes each block's attn/mlp on the perturbed
+    # Under the all-block conditions the LM still computes each block's attn/mlp on the perturbed
     # residual: how far do its own activations drift from clean?
     drift = [c for c in ("stack_closed", "dit_stack") if c in C]
     if drift:
@@ -813,7 +879,7 @@ def plot_all(res: dict, out_dir: Path) -> list[Path]:
             ax.set_yticks(range(J), [f"block {l}" for l in range(J)], fontsize=8)
             ax.set_title(_STACK_LABELS[c], fontsize=10)
             fig.colorbar(im, ax=ax, shrink=0.8)
-        fig.suptitle("Drift of GPT-2's own activations with every block substituted: ‖live − clean‖ / ‖clean‖ "
+        fig.suptitle("Drift of the LM's own activations with every block substituted: ‖live − clean‖ / ‖clean‖ "
                      "per component (block 0 sees the clean embedding)", x=0.01, ha="left", fontweight="bold")
         fig.tight_layout()
         p = out_dir / "stack_drift_slots.png"
@@ -821,6 +887,17 @@ def plot_all(res: dict, out_dir: Path) -> list[Path]:
         plt.close(fig)
         paths.append(p)
     return paths
+
+
+def log_substitution_wandb(res: dict, out_dir: Path, project: str | None) -> str | None:
+    """Headline scalars per condition (final-output metrics, not the per-block lists) to W&B group ``eval``."""
+    from specdec_af.analysis.eval_results import log_eval_wandb
+    keys = ("final_kl", "final_top1", "acceptance", "true_top1", "ce", "ppl", "dce", "dppl", "ppl_ratio",
+            "fraction_recovered", "terminal_top1", "terminal_ppl")
+    scalars = {c: {k: m[k] for k in keys if isinstance(m.get(k), (int, float))} for c, m in res["conditions"].items()}
+    return log_eval_wandb(project, f"substitution/{Path(out_dir).name}", scalars, out_dir=out_dir, job_type="substitution",
+                          config={"checkpoint": res["checkpoint"], "family": res.get("family"), "split": res["split"],
+                                  "n_positions": res["n_positions"], "seed": res["seed"]})
 
 
 def main() -> int:
@@ -841,6 +918,7 @@ def main() -> int:
     ap.add_argument("--ldm-cfg-w", type=float, default=1.0)
     ap.add_argument("--ldm-weights", choices=["ema", "raw"], default="ema")
     ap.add_argument("--cpu", action="store_true")
+    ap.add_argument("--wandb-project", default=None, help="log the summary metrics to W&B group 'eval' (off if unset)")
     ap.add_argument("--replot", action="store_true", help="redraw summary + plots from <out>/metrics.json; no GPU run")
     a = ap.parse_args()
     if a.replot:
@@ -850,6 +928,7 @@ def main() -> int:
             print("  plot:", p)
         return 0
     cfg = load_config(a.config)
+    assert_family((cfg.get("model") or {}).get("family"))
     cache_dir = a.cache_dir or Path(expand_env(cfg["paths"]["cache_dir"]))
     n_pos = a.n_positions or int(cfg["cache_v2"]["val_positions"])
     device = pick_device(force_cpu=a.cpu)
@@ -857,10 +936,12 @@ def main() -> int:
                            conditions=a.conditions, batch_size=a.batch_size,
                            n_mean_positions=a.n_mean_positions, dump_residuals=a.dump_residuals, seed=a.seed,
                            split=a.split, ldm_checkpoint=a.ldm_checkpoint, ldm_steps=a.ldm_steps,
-                           ldm_cfg_w=a.ldm_cfg_w, ldm_weights=a.ldm_weights)
+                           ldm_cfg_w=a.ldm_cfg_w, ldm_weights=a.ldm_weights,
+                           model_name=(cfg.get("model") or {}).get("name"))
     print(write_summary(res, a.out).read_text(), flush=True)
     for p in plot_all(res, a.out):
         print("  plot:", p)
+    log_substitution_wandb(res, a.out, a.wandb_project)
     return 0
 
 
