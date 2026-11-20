@@ -1,0 +1,79 @@
+# Llama-3.2-1B scale-up: VAE v3 on 16-block, 31,744-wide traces (plan: ~/.claude/plans/snoop-around-on-the-wild-beacon.md).
+# Launch with SPECDEC_FAMILY=llama32_1b (model.family below is checked against it).
+# Based on default.yaml; every GPT-2-specific value of the sections below is overridden here. NB: mappings
+# deep-merge, so `block:` / `slot:` dicts are spelled out in full rather than layered on scale2.yaml's.
+base: default.yaml
+
+model:
+  name: "meta-llama/Llama-3.2-1B"
+  family: llama32_1b
+
+paths:                    # AICR: /scratch is purged after 30 days; milestones/finals are mirrored by scripts/aicr/mirror_to_work.sh
+  cache_dir: "${SPECDEC_ROOT:-./outputs/llama}/cache_l1b"     # val slice + chunk_norm_stats.pt (`train --chunknorm-fit`)
+  output_dir: "${SPECDEC_ROOT:-./outputs/llama}/outputs"
+
+cache_v2:                 # geometry shared with the stream producer
+  seq_len: 256            # every window starts with BOS
+  n_pos: 64               # positions per sequence (VAE; the DiT uses 32): amortises the Llama forward
+  p_min: 32
+  seed: 1401
+  n_calibration_seq: 1000 # ChunkNorm fit sequences
+  val_positions: 5000
+
+stream:
+  tokens_path: "${SPECDEC_ROOT:-./outputs/llama}/tokens/l1b/train.npy"
+  seed: 1402
+  n_pos: 64
+  seqs_per_chunk: 64      # per producer chunk: 4,096 positions × 16 blocks = 65,536 items = 64 per-rank batches (≈ 4.2 GB bf16 traces)
+  micro_bs: 16            # sequences per Llama forward (data engineer retunes in the Phase-0 bench)
+  round_fp16: false       # traces are not rounded to fp16: Llama massive activations can exceed 65,504
+  gpt2_precision: bf16    # legacy key name = teacher forward precision; parity gate in Phase 0c
+
+vae:
+  d_latent: 512           # per block; Z per position = 16 × 512 = 8,192 (sweep candidates 256 / 512 / 1024)
+  hidden: 4096            # residual-tower width
+  n_res_blocks: 2         # 0 = legacy 3-layer towers; sweep candidates 2 / 3
+  decoder_output_space: raw   # option D, as rev-7 / S2
+  loss_weights:           # S2 recipe with the terminal block mapped 11 → 15 (Phase-0c loss-weight sanity may revise)
+    block: {0: 4.0, 15: 4.0}
+    slot: {}              # keys: the family's slot names, e.g. {qkv_out: 0.5, gate_out: 0.5}
+    normalize: true
+    terminal_logit_kl: 0.1  # KL(teacher ‖ tied-lm_head(recon terminal slot)); vocab matmul chunked over items
+
+chunk_norm:
+  std_floor_rel: null     # optional robust clamp (floor each (block, slot) std at rel × slot median); OFF unless
+                          # the massive-activation audit asks for it, e.g. 0.01. Passed to `train --chunknorm-fit`.
+
+training:                 # per-rank batch 1,024 items × 8 ranks = 8,192 global (plan §3)
+  batch_size: 1024
+  lr: 1.0e-3              # 5e-4 @ batch 256 in S2; ≈ 1e-3 at 8,192 — settled by the Phase-0c sanity runs
+  lr_warmup_steps: 5000
+  lr_schedule: cosine
+  lr_min_ratio: 0.1
+  beta_max: 0.003         # per-dim β as S2
+  beta_anneal_steps: 400000   # ≈ 10 % of the run
+  free_bits: 0.1
+  grad_clip_norm: 1.0
+  n_steps: 3906250        # 2.0 B positions × 16 blocks / 8,192; trimmed after the Phase-0 bench (two chained 24 h jobs)
+  seed: 42
+  data_source: stream
+  precision: bf16         # autocast the VAE forward; params / optimizer / loss stay fp32
+  abort_on_nan: true      # non-finite grad norm → raise before the optimizer step (last checkpoint stays good)
+  log_every: 50
+  val_every_steps: 25000
+  val_max_batches: 50
+  inflight_every_steps: 25000
+  inflight_positions: 2000
+  ood_cache_dir: null     # WikiText-103 val cache, set at submit time
+  checkpoint:             # specdec_af/utils/ckpt_policy.py
+    every_minutes: 30     # rotating full-state resume checkpoints
+    keep_last: 3
+    milestone_fracs: [0.01, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]   # weights-only, kept forever
+
+# ---- ldm: OWNED BY THE LDM ENGINEER (DiT-B / DiT-L, Llama conditioner). Placeholder; do not edit from the VAE side. ----
+ldm: {}
+
+logging:
+  wandb_project: specdec-af-llama1b
+  wandb_entity: null
+  require_wandb: true     # hard-fail at startup unless WANDB_MODE=offline or a login exists (no silent disable)

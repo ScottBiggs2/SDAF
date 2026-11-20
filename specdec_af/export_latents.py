@@ -7,8 +7,8 @@ indices needed to attach prefixes at load time (the generator builds e.g. the
 
 Outputs under ``${output_dir}/latents/<run_name>/``:
 
-    mu.npy           fp16  [N_pos, 12, d_latent]
-    logvar.npy       fp16  [N_pos, 12, d_latent]
+    mu.npy           fp16  [N_pos, n_blocks, d_latent]
+    logvar.npy       fp16  [N_pos, n_blocks, d_latent]
     shard_idx.npy    int32 [N_pos]   cache shard number (shards/shard_NNNN)
     pos_seq_idx.npy  int32 [N_pos]   row of that shard's seq_tokens.npy
     seq_global_idx.npy int64 [N_pos] global packed-stream sequence index
@@ -36,6 +36,7 @@ import torch
 
 from specdec_af.data.dataset import list_shards, read_split
 from specdec_af.evaluate import encode_traces
+from specdec_af.models.family import SPEC
 from specdec_af.training.checkpoint import load_vae_checkpoint
 from specdec_af.training.train import expand_env, pick_device
 from specdec_af.utils.config import file_sha256, load_config
@@ -102,6 +103,7 @@ def export_latents(
         "checkpoint": str(checkpoint), "checkpoint_sha256": file_sha256(checkpoint),
         "mode": loaded["mode"], "step": loaded["step"],
         "d_latent": d, "n_layers": J, "n_positions": n_total, "cache_dir": str(cache_dir),
+        "family": SPEC.name, "vae_arch": dict(vae.arch),
         "n_val_positions": int(is_val.sum()), "shards": ranges,
         "bytes": int(sum(f.stat().st_size for f in out_dir.iterdir() if f.suffix == ".npy")),
     }

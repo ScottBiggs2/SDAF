@@ -54,6 +54,20 @@ def load_config(path: Path | str) -> dict:
     return _deep_merge(load_config(path.parent / base), cfg) if base else cfg
 
 
+def git_info() -> dict:
+    """``{git_commit, git_dirty, git_diff_sha}`` of the repo this module lives in (empty if not a checkout)."""
+    import subprocess
+    root = Path(__file__).resolve().parents[2]
+    try:
+        run = lambda *a: subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True,  # noqa: E731
+                                        timeout=10, check=True).stdout
+        diff = run("diff", "HEAD")
+        return {"git_commit": run("rev-parse", "HEAD").strip(), "git_dirty": bool(diff.strip()),
+                "git_diff_sha": hashlib.sha256(diff.encode()).hexdigest()[:12] if diff.strip() else None}
+    except Exception:
+        return {}
+
+
 def file_sha256(path: str | Path | None) -> str | None:
     if not path or not Path(path).exists():
         return None
