@@ -427,14 +427,8 @@ def check_wandb_login(project: str | None, require: bool) -> None:
     key would otherwise degrade silently to "wandb disabled"). ``WANDB_MODE=offline|disabled`` is exempt."""
     if not project or not require or os.environ.get("WANDB_MODE", "online") in ("offline", "disabled", "dryrun"):
         return
-    key = os.environ.get("WANDB_API_KEY")
-    if not key:
-        try:
-            import netrc
-            key = (netrc.netrc().authenticators("api.wandb.ai") or (None, None, None))[2]
-        except (OSError, netrc.NetrcParseError):
-            key = None
-    if not key:
+    from specdec_af.utils.wandb_auth import has_wandb_login
+    if not has_wandb_login():
         raise SystemExit("logging.require_wandb is set but there is no W&B login (run `wandb login`, export "
                          "WANDB_API_KEY, or set WANDB_MODE=offline)")
 

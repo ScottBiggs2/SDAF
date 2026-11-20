@@ -80,13 +80,9 @@ aicr_wandb_check() {
   # Ask wandb itself (it knows its configured host: wandb 0.31 logs in against api.forge.coreweave.com, not
   # api.wandb.ai, so grepping ~/.netrc for one hostname is wrong).
   python - <<'PY' || { echo "FATAL: no usable W&B login (run 'wandb login' once on AICR, in the specdec_llama venv), or the key was rejected / the host is unreachable." >&2; echo "       To run anyway: AICR_WANDB=offline (the epilogue will 'wandb sync')." >&2; return 1; }
-import os, sys, wandb
-key = os.environ.get("WANDB_API_KEY") or wandb.api.api_key
-if not key:
-    print("wandb check: no API key found (no WANDB_API_KEY, nothing in ~/.netrc for the configured host)")
-    sys.exit(1)
-print("wandb check: base_url =", wandb.api.settings("base_url"))
-ok = wandb.login(verify=True, relogin=False)
+import sys, wandb
+# wandb >= 0.31: wandb.api is deprecated; login(prompt=False) checks credentials without prompting.
+ok = wandb.login(prompt=False, verify=True)
 print("wandb check: login verified =", ok)
 sys.exit(0 if ok else 1)
 PY

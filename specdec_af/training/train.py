@@ -278,16 +278,11 @@ class WandbLogger:
             return
         if mode == "disabled":
             raise RuntimeError("logging.require_wandb is set but WANDB_MODE=disabled")
-        if os.environ.get("WANDB_API_KEY"):
+        from specdec_af.utils.wandb_auth import has_wandb_login
+        if has_wandb_login():
             return
-        try:
-            import netrc
-            if netrc.netrc().authenticators("api.wandb.ai"):
-                return
-        except Exception:
-            pass
         raise RuntimeError("logging.require_wandb is set, WANDB_MODE is not offline and no W&B login was found "
-                           "(WANDB_API_KEY or ~/.netrc api.wandb.ai): run `wandb login` or set WANDB_MODE=offline")
+                           "(WANDB_API_KEY or a W&B host in ~/.netrc): run `wandb login` or set WANDB_MODE=offline")
 
     def alert(self, title: str, text: str, *, min_interval_s: float = 1800.0) -> None:
         """``wandb.alert`` (guarded; at most one per ``title`` per ``min_interval_s``). Never raises."""
