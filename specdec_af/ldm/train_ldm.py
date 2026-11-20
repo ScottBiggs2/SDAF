@@ -106,46 +106,7 @@ from specdec_af.utils.config import expand_env, file_sha256, load_config, pick_d
 from specdec_af.utils import dist as D
 from specdec_af.utils.precision import PRECISIONS, autocast
 
-try:
-    from specdec_af.utils.ckpt_policy import CheckpointPolicy, sha256_file, write_manifest
-except ImportError:   # fallback stub until the shared module (VAE-trainer package) merges; same API
-    import hashlib
-
-    class CheckpointPolicy:
-        """Resume checkpoints every ``every_minutes`` of wall time (rotating the last ``keep_last``) +
-        milestone fractions of ``total_steps`` (each reported once)."""
-
-        def __init__(self, run_dir, keep_last: int = 3, every_minutes: float = 30.0,
-                     milestone_fracs=(), total_steps: int = 0) -> None:
-            self.dir, self.keep_last, self.every = Path(run_dir) / "checkpoints", keep_last, every_minutes * 60.0
-            self.fracs, self.total, self._last, self._done = tuple(milestone_fracs), int(total_steps), time.time(), set()
-
-        def should_save_resume(self, step: int, now: float) -> bool:
-            if now - self._last >= self.every:
-                self._last = now
-                return True
-            return False
-
-        def milestones_due(self, step: int) -> list[float]:
-            due = [f for f in self.fracs if f not in self._done and step >= max(1, int(np.ceil(f * self.total)))]
-            self._done.update(due)
-            return due
-
-        def rotate(self) -> None:
-            for old in sorted(self.dir.glob("step_*.pt"))[:-self.keep_last]:
-                old.unlink()
-
-    def sha256_file(path) -> str:
-        h = hashlib.sha256()
-        with open(path, "rb") as fh:
-            for blk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(blk)
-        return h.hexdigest()
-
-    def write_manifest(run_dir, **info) -> Path:
-        out = Path(run_dir) / "manifest.json"
-        out.write_text(json.dumps(info, indent=2, default=str))
-        return out
+from specdec_af.utils.ckpt_policy import CheckpointPolicy, sha256_file, write_manifest
 
 FORMAT = "ldm_v1"
 _TAG_NOISE, _TAG_VAL = 20, 21
@@ -693,11 +654,10 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
     ck_cfg = cfg.checkpoint or {}
     policy = None
     if ck_cfg.get("policy"):
-        policy = CheckpointPolicy(output_dir, keep_last=int(ck_cfg.get("keep_last", 3)),
+        policy = CheckpointPolicy(output_dir, total_steps=cfg.n_steps, keep_last=int(ck_cfg.get("keep_last", 3)),
                                   every_minutes=float(ck_cfg.get("every_minutes", 30)),
                                   milestone_fracs=tuple(ck_cfg.get("milestone_fracs", (0.01, 0.1, 0.2, 0.3, 0.4, 0.5,
-                                                                                        0.6, 0.7, 0.8, 0.9))),
-                                  total_steps=cfg.n_steps)
+                                                                                        0.6, 0.7, 0.8, 0.9, 1.0))))
 
     t0 = time.time()
     win = {"dirty": False}   # a validation / checkpoint / in-flight eval ran inside the current throughput window
@@ -872,12 +832,11 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
                 break
             if policy is not None:
                 if main:
-                    for f in policy.milestones_due(step):
-                        mp = ckpt_dir / f"milestone_{int(round(f * 100)):03d}pct.pt"
-                        if not mp.exists():
-                            _save(mp, resume=False)
+                    for _frac, mp in policy.milestones_due(step):
+                        _save(mp, resume=False)
                     if policy.should_save_resume(step, time.time()):
-                        _save(ckpt_dir / f"step_{step:06d}.pt")
+                        _save(policy.resume_path(step))
+                        policy.mark_saved(step, time.time())
                         policy.rotate()
             elif cfg.checkpoint_every_steps > 0 and step % cfg.checkpoint_every_steps == 0:
                 _save(ckpt_dir / f"step_{step:06d}.pt")
@@ -900,7 +859,7 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
     complete = step >= cfg.n_steps
     final_path = None
     if out_of_time and not complete:
-        _save(ckpt_dir / f"step_{step:06d}.pt")
+        _save(policy.resume_path(step) if policy is not None else ckpt_dir / f"step_{step:06d}.pt")
         if policy is not None and main:
             policy.rotate()
         _p(f"\nWALL BUDGET HIT at step {step}/{cfg.n_steps}; resume with --resume auto", flush=True)

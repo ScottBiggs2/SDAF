@@ -298,7 +298,7 @@ def test_ddp_two_ranks_sync_and_geometry(ldm_latents, trained_run, tmp_path):
                                 str(tmp_path / "run"), q), nprocs=2, join=True)
     res = sorted(q.get(timeout=30) for _ in range(2))
     assert [r[1] for r in res] == [4, 4] and [r[2] for r in res] == [8, 8] and all(r[3] for r in res)
-    assert (tmp_path / "run" / "checkpoints" / "milestone_050pct.pt").exists()
+    assert (tmp_path / "run" / "milestones" / "step_00000002.pt").exists()  # ceil(0.5 × 4)
     assert (tmp_path / "run" / "manifest.json").exists()
     ck = load_ldm_checkpoint(tmp_path / "run" / "checkpoints" / "final.pt")
     assert ck["raw"]["geometry"] == {"world": 2, "per_rank_batch": 4, "global_batch": 8}
@@ -318,14 +318,14 @@ def test_train_llama_encoder_policy_and_resume(ldm_latents, trained_run, tmp_pat
                loss_weights={"block": {0: 4.0, "terminal": 4.0}, "terminal_logit_kl": 0.0})
     s = train_ldm(cfg, trained_run["cache_dir"], tmp_path / "run", device=dev)
     ck_dir = tmp_path / "run" / "checkpoints"
-    assert s["complete"] and (ck_dir / "final.pt").exists() and (ck_dir / "milestone_025pct.pt").exists()
-    assert (ck_dir / "milestone_050pct.pt").exists() and len(list(ck_dir.glob("step_*.pt"))) <= 2
+    assert s["complete"] and (ck_dir / "final.pt").exists() and (tmp_path / "run" / "milestones" / "step_00000002.pt").exists()
+    assert (tmp_path / "run" / "milestones" / "step_00000004.pt").exists() and len(list(ck_dir.glob("step_*.pt"))) <= 2
     assert (tmp_path / "run" / "manifest.json").exists()
     ck = load_ldm_checkpoint(ck_dir / "final.pt")
     assert isinstance(ck["ldm"].encoder, LlamaPrefixEncoder) and ck["ldm"].dit.cfg.trim_hidden_prefix
     assert ck["raw"]["encoder"] is not None and "embed_table" not in ck["raw"]["encoder"]
     assert s["n_params_encoder_trainable"] > 0 and ck["raw"]["geometry"]["world"] == 1
-    mile = load_ldm_checkpoint(ck_dir / "milestone_050pct.pt")
+    mile = load_ldm_checkpoint(tmp_path / "run" / "milestones" / "step_00000004.pt")
     assert mile["train_state"] is None and mile["step"] == 4
     # resume (exact, like the MDLM path): 8 == 4 + resume + 4
     train_ldm(_cfg(ldm_latents, trained_run, n_steps=4, loss_weights=cfg.loss_weights), trained_run["cache_dir"],
