@@ -161,3 +161,33 @@ def mcurve(row: dict, prefix: str = "") -> tuple[list[str], list[float]]:
     order = ["null", "m0", "m2", "m8", "m32", "mfull"]
     xs = [n for n in order if n in names]
     return xs, [row[f"{prefix}top1/{n}"] for n in xs]
+
+
+def save_inflight_figure(m: dict, path: Path, *, step: int) -> Path | None:
+    """One PNG of the per-block in-flight VAE metrics (recon cosine, KL, active units vs block index) for W&B.
+    Block count comes from the keys, so it serves 12 (GPT-2) and 16 (Llama) blocks. ``None`` if matplotlib
+    is unavailable or there are no per-block keys."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception:
+        return None
+    series = {"val recon cosine": "val/recon_cos/b", "KL (nats / block)": "latent/kl/b",
+              "active units": "latent/active_units/b"}
+    cols = {t: [m[k] for k in sorted(m) if k.startswith(pre)] for t, pre in series.items()}
+    cols = {t: v for t, v in cols.items() if v}
+    if not cols:
+        return None
+    fig, axes = plt.subplots(1, len(cols), figsize=(4.2 * len(cols), 3.2), squeeze=False)
+    for ax, (title, ys) in zip(axes[0], cols.items()):
+        ax.bar(range(len(ys)), ys, color="#4c78a8")
+        ax.set_title(title, fontsize=10)
+        ax.set_xlabel("block")
+    fig.suptitle(f"in-flight @ step {step}  (val top-1 {m.get('val/top1_agreement', float('nan')):.3f})", fontsize=10)
+    fig.tight_layout()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path

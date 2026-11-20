@@ -35,7 +35,9 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from specdec_af.models.chunk_index import BOUNDARY_OUT_SLOT, SLOT_NAMES, SLOT_OFFSETS, TERMINAL_BLOCK
+from specdec_af.models.chunk_index import (
+    BOUNDARY_OUT_SLOT, N_LAYERS_DEFAULT, SLOT_NAMES, SLOT_OFFSETS, TERMINAL_BLOCK,
+)
 from specdec_af.models.chunk_norm import ChunkNorm, build_mask
 
 
@@ -135,7 +137,7 @@ def _multipliers(spec, names: list[str], what: str) -> list[float]:
     return out
 
 
-def resolve_loss_weights(cfg: dict | None, n_layers: int = 12) -> tuple[Tensor | None, dict]:
+def resolve_loss_weights(cfg: dict | None, n_layers: int = N_LAYERS_DEFAULT) -> tuple[Tensor | None, dict]:
     """``vae.loss_weights`` → ``([n_layers, D_CHUNK]`` multiplier grid or ``None``, resolved summary).
 
     Grid = block multiplier × slot multiplier on active elements (pads 0). ``normalize`` (default
@@ -147,7 +149,7 @@ def resolve_loss_weights(cfg: dict | None, n_layers: int = 12) -> tuple[Tensor |
     if unknown:
         raise ValueError(f"unknown loss_weights keys {sorted(unknown)}; valid: {LOSS_WEIGHT_KEYS}")
     blk = _multipliers(cfg.get("block"), [str(j) for j in range(n_layers)], "block")
-    slt = _multipliers(cfg.get("slot"), list(SLOT_NAMES), "slot")
+    slt = _multipliers(cfg.get("slot"), list(SLOT_NAMES), "slot")  # names come from the active family
     normalize = bool(cfg.get("normalize", True))
     summary = {"block": blk, "slot": dict(zip(SLOT_NAMES, slt)), "normalize": normalize, "norm_factor": 1.0,
                "terminal_logit_kl": float(cfg.get("terminal_logit_kl", 0.0) or 0.0)}
@@ -168,11 +170,25 @@ def resolve_loss_weights(cfg: dict | None, n_layers: int = 12) -> tuple[Tensor |
     return grid, summary
 
 
+def _logit_kl_chunk(rec: Tensor, tgt: Tensor, lm_head) -> Tensor:
+    """Per-item ``[n]`` KL(softmax(lm_head(tgt)) ‖ softmax(lm_head(rec)))."""
+    dt = lm_head.weight.dtype  # the frozen teacher head may be bf16 (Llama); inputs are fp32
+    lq = F.log_softmax(lm_head(rec.to(dt)).float(), -1)
+    with torch.no_grad():
+        lp = F.log_softmax(lm_head(tgt.to(dt)).float(), -1)
+    return (lp.exp() * (lp - lq)).sum(-1)
+
+
 def terminal_logit_kl(recon: Tensor, chunk_raw: Tensor, block_ids: Tensor, chunk_norm: ChunkNorm,
-                      lm_head, *, mode: Mode) -> Tensor:
-    """KL(teacher ‖ student) of the next-token readout on terminal items (block 11, ``boundary_out``):
-    teacher = ``lm_head`` of the real terminal slot, student = of the reconstruction. Mean over terminal
-    items; 0 when the batch has none. ``lm_head`` is frozen (gradients reach only ``recon``)."""
+                      lm_head, *, mode: Mode, vocab_chunk_items: int = 32) -> Tensor:
+    """KL(teacher ‖ student) of the next-token readout on terminal items (block ``TERMINAL_BLOCK``,
+    ``boundary_out``): teacher = ``lm_head`` of the real terminal slot, student = of the reconstruction.
+    Mean over terminal items; 0 when the batch has none. ``lm_head`` is frozen (gradients reach only
+    ``recon``).
+
+    Memory: the ``[items, vocab]`` logits (128,256 wide for Llama) are never held for more than
+    ``vocab_chunk_items`` items; with autograd on, each chunk is re-computed in the backward
+    (``torch.utils.checkpoint``) instead of keeping its log-softmax alive."""
     term = block_ids == TERMINAL_BLOCK
     if not term.any():
         return recon.sum() * 0.0
@@ -180,10 +196,19 @@ def terminal_logit_kl(recon: Tensor, chunk_raw: Tensor, block_ids: Tensor, chunk
     rec = recon[term]
     if mode == "option_4":
         rec = chunk_norm.invert_per_item(rec, block_ids[term])
-    lq = F.log_softmax(lm_head(rec[:, s:e]).float(), -1)
-    with torch.no_grad():
-        lp = F.log_softmax(lm_head(chunk_raw[term, s:e]).float(), -1)
-    return (lp.exp() * (lp - lq)).sum(-1).mean()
+    rec, tgt = rec[:, s:e], chunk_raw[term, s:e]
+    n = rec.shape[0]
+    if n <= vocab_chunk_items:
+        return _logit_kl_chunk(rec, tgt, lm_head).mean()
+    total = rec.new_zeros(())
+    for a in range(0, n, vocab_chunk_items):
+        r, t = rec[a:a + vocab_chunk_items], tgt[a:a + vocab_chunk_items]
+        if torch.is_grad_enabled() and r.requires_grad:
+            from torch.utils.checkpoint import checkpoint
+            total = total + checkpoint(_logit_kl_chunk, r, t, lm_head, use_reentrant=False).sum()
+        else:
+            total = total + _logit_kl_chunk(r, t, lm_head).sum()
+    return total / n
 
 
 def unnormalized_terminal_mse(
@@ -194,7 +219,7 @@ def unnormalized_terminal_mse(
     *,
     mode: Mode,
 ) -> Tensor:
-    """Unnormalized MSE on the **terminal slot** (j=11, slot ``boundary_out``).
+    """Unnormalized MSE on the **terminal slot** (j=``TERMINAL_BLOCK``, slot ``boundary_out``).
 
     This is the cross-mode comparison metric. Computed
     in raw-activation² units regardless of mode. Items not belonging to block
@@ -225,7 +250,7 @@ def per_block_diagnostics(
     logvar: Tensor,
     *,
     mode: Mode,
-    n_layers: int = 12,
+    n_layers: int = N_LAYERS_DEFAULT,
 ) -> dict[str, Tensor]:
     """Per-block aggregates for training-loop logging.
 
@@ -254,4 +279,28 @@ def per_block_diagnostics(
         out["kl"][b] = kl_per_item.mean().detach()
         out["mu_norm"][b] = mu[m].norm(dim=-1).mean().detach()
         out["logvar_mean"][b] = logvar[m].mean().detach()
+    return out
+
+
+def per_slot_recon(recon: Tensor, chunk_raw: Tensor, block_ids: Tensor, chunk_norm: ChunkNorm, *,
+                   mode: Mode) -> dict[str, float]:
+    """Unweighted recon loss per slot (mode-native units, as :func:`chunk_recon_loss`), over the batch.
+
+    Slots with no active element in the batch (e.g. ``boundary_out`` when no terminal item is present)
+    are omitted. Slot names come from the active family. For W&B ``train/recon_slot/<name>``."""
+    if mode == "option_4":
+        sq = (chunk_norm.invert_per_item(recon, block_ids) - chunk_raw).pow(2)
+        w = chunk_norm.mask_per_item(block_ids)
+    elif mode == "option_d":
+        sq = (recon - chunk_raw).pow(2)
+        w = chunk_norm.loss_weight_per_item(block_ids)
+    else:
+        raise ValueError(f"unknown mode {mode!r}")
+    act = (chunk_norm.mask_per_item(block_ids) > 0).float()
+    out = {}
+    for name in SLOT_NAMES:
+        s, e = SLOT_OFFSETS[name]
+        n = act[:, s:e].sum()
+        if n > 0:
+            out[name] = float((sq[:, s:e] * w[:, s:e]).sum() / n)
     return out
