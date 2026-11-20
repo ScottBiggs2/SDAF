@@ -55,8 +55,11 @@ import torch
 from torch import Tensor
 
 from specdec_af.data.dataset import PositionSet, list_shards, read_split
+from specdec_af.models.family import SPEC
 
-MASK_ID = 50257
+# The [MASK] slot id. GPT-2: one past the vocabulary (MDLM's extra row). Llama-3: a reserved special token
+# (never in text); the conditioner maps it to a separate learned vector, never to the (frozen) table row.
+MASK_ID = 50257 if SPEC.name == "gpt2" else 128002
 REGIMES = ("null", "suffix", "holes", "spans")
 NULL, SUFFIX, HOLES, SPANS = 0, 1, 2, 3
 _TAG_STATIC_SHUFFLE, _TAG_CONDITION = 10, 11
@@ -147,15 +150,18 @@ class LatentTable:
 
 class StaticLatentBatches:
     """Shuffled batches over table ``rows``; epoch ``e`` = permutation ``rng([seed, tag, e])``
-    (remainder dropped). Same interface as the stream consumers."""
+    (remainder dropped). Same interface as the stream consumers. DDP: ``batch_size`` is per rank and global batch ``i`` is
+    ``perm[i·B·world : (i+1)·B·world]``, rank ``r`` taking its contiguous ``B`` rows; ``world = 1`` is the
+    single-process order exactly."""
 
     def __init__(self, table: LatentTable, rows: np.ndarray, *, batch_size: int, seed: int,
-                 device: torch.device | str = "cpu") -> None:
+                 device: torch.device | str = "cpu", rank: int = 0, world: int = 1) -> None:
         self.table, self.rows = table, np.asarray(rows, dtype=np.int64)
         self.batch_size, self.seed, self.device = int(batch_size), int(seed), device
-        self.batches_per_epoch = len(self.rows) // self.batch_size
+        self.rank, self.world = int(rank), int(world)
+        self.batches_per_epoch = len(self.rows) // (self.batch_size * self.world)
         if self.batches_per_epoch < 1:
-            raise ValueError(f"{len(self.rows)} rows < batch_size {self.batch_size}")
+            raise ValueError(f"{len(self.rows)} rows < global batch {self.batch_size * self.world}")
         self.n_items = len(self.rows)
         self.epoch, self.skip_batches = 0, 0
 
@@ -167,9 +173,10 @@ class StaticLatentBatches:
 
     def __iter__(self):
         perm = np.random.default_rng([self.seed, _TAG_STATIC_SHUFFLE, self.epoch]).permutation(len(self.rows))
-        bs = self.batch_size
+        bs, gb = self.batch_size, self.batch_size * self.world
         for i in range(self.skip_batches, self.batches_per_epoch):
-            yield self.table.raw_batch(self.rows[perm[i * bs:(i + 1) * bs]], self.device)
+            lo = i * gb + self.rank * bs
+            yield self.table.raw_batch(self.rows[perm[lo:lo + bs]], self.device)
 
 
 # ----------------------------------------------------------------------
@@ -188,6 +195,11 @@ class ConditionConfig:
     holes_rate: list = field(default_factory=lambda: [0.0, 0.5])
     n_spans: int = 8
     span_p: float = 0.5
+
+    def __post_init__(self) -> None:
+        if SPEC.name != "gpt2" and not 0 <= self.mask_id < SPEC.vocab_size:
+            raise ValueError(f"condition.mask_id={self.mask_id} outside the {SPEC.name} vocabulary "
+                             f"[0, {SPEC.vocab_size})")
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "ConditionConfig":
@@ -256,6 +268,8 @@ class ConditionSampler:
         """
         dev, W, B = seq_tokens.device, self.cfg.W, seq_tokens.shape[0]
         g = generator
+        if (seq_tokens == self.cfg.mask_id).any():
+            raise ValueError(f"mask_id={self.cfg.mask_id} occurs in the token stream; pick a reserved id that does not")
         ids, in_seq = self.window(seq_tokens, pos)
         if regime is None:
             u = torch.rand(B, generator=g, dtype=torch.float64)
@@ -308,10 +322,11 @@ def z_from(raw: dict, z_source: str, generator: torch.Generator) -> Tensor:
 
 
 def condition_batch(raw: dict, sampler: ConditionSampler, *, z_source: str, seed: int,
-                    epoch: int, batch_in_epoch: int, tag: int = _TAG_CONDITION, **fixed) -> dict:
+                    epoch: int, batch_in_epoch: int, tag: int = _TAG_CONDITION, rank: int = 0, **fixed) -> dict:
     """Raw batch → ``{z0, ids, visible, T, regime, m, ...provenance}``; a pure function of the cursor
-    (``tag`` separates independent streams, e.g. the fixed val conditions)."""
-    g = batch_generator(seed, tag, epoch, batch_in_epoch)
+    (``tag`` separates independent streams, e.g. the fixed val conditions; DDP ranks > 0 add their rank to
+    the key so ranks draw independent conditions, rank 0 is the single-process draw)."""
+    g = batch_generator(seed, tag, epoch, batch_in_epoch, *((rank,) if rank else ()))
     cond = sampler.sample(raw["seq_tokens"], raw["pos"], generator=g, **fixed)
     out = {"z0": z_from(raw, z_source, g), **cond, "seq_id": raw["seq_id"]}
     if "row" in raw:
@@ -323,10 +338,13 @@ def condition_batch(raw: dict, sampler: ConditionSampler, *, z_source: str, seed
 # Stream source
 # ----------------------------------------------------------------------
 
-def build_stream_batches(cfg, cache_dir: Path | str, *, device, gpt2=None, expect_d_latent: int | None = None):
+def build_stream_batches(cfg, cache_dir: Path | str, *, device, gpt2=None, expect_d_latent: int | None = None,
+                         rank: int = 0, world: int = 1):
     """``(StreamingLatentBatches, producer)`` for an :class:`~specdec_af.ldm.train_ldm.LDMTrainConfig`:
     live GPT-2 → frozen VAE (``cfg.vae_checkpoint``) on ``device``, val sequences excluded,
-    restricted to ``cfg.train_half``. ``cfg.stream`` = :func:`~specdec_af.data.stream.stream_cfg_from`."""
+    restricted to ``cfg.train_half``. ``cfg.stream`` = :func:`~specdec_af.data.stream.stream_cfg_from`.
+    DDP: each rank builds its own producer and consumer (``rank`` / ``world`` → ``StreamingLatentBatches``);
+    ``cfg.batch_size`` is per rank."""
     from specdec_af.data.stream import STREAM_DEFAULTS, StreamingLatentBatches, TokenSequences, build_producer
     from specdec_af.training.checkpoint import load_vae_checkpoint
 
@@ -342,8 +360,14 @@ def build_stream_batches(cfg, cache_dir: Path | str, *, device, gpt2=None, expec
         raise ValueError(f"vae_checkpoint d_latent={loaded['vae'].d_latent} != latent export d_latent="
                          f"{expect_d_latent}; the DiT is sized from the export")
     producer = build_producer(scfg, cache_dir, device=device, gpt2=gpt2, include=include)
+    kw = {}
+    if world > 1:   # thin shim: the data package's consumer takes rank / world; fail loudly if it does not yet
+        import inspect
+        if "rank" not in inspect.signature(StreamingLatentBatches.__init__).parameters:
+            raise NotImplementedError("StreamingLatentBatches has no rank/world kwargs yet (data package)")
+        kw = {"rank": rank, "world": world}
     src = StreamingLatentBatches(producer, loaded["vae"], loaded["chunk_norm"], batch_size=cfg.batch_size,
-                                 seed=int(scfg["seed"]), chunks_per_buffer=int(scfg["latent_chunks_per_buffer"]))
+                                 seed=int(scfg["seed"]), chunks_per_buffer=int(scfg["latent_chunks_per_buffer"]), **kw)
     print(f"stream: {len(producer.plan.train_ids)} train sequences (half={cfg.train_half}, "
           f"val excluded {producer.plan.exclude}), {producer.plan.chunks_per_pass} chunks/pass", flush=True)
     return src, producer

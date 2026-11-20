@@ -26,6 +26,11 @@ attention). "Absent" stays distinct from "hidden" ([MASK] inside the
 sequence, which is attended). Null rows keep every slot: masking by T would
 leak T into the unconditional branch.
 
+Llama family (``n_tokens`` = 16 blocks): ``trim_hidden_prefix`` narrows the keys to the span from the first
+visible slot to x_T (a null row keeps only x_T's [MASK] slot; pooling follows), and ``bucket_ctx_caps``
+projects cross-attention K/V only over each row's span bucket (exact; K/V over all W slots would otherwise
+be most of the DiT's FLOPs). Both default off, so the GPT-2 path is unchanged.
+
 ``self_attn_mask="diag"`` makes blocks independent given the condition (the
 Stage-7 per-block baseline). Interp hooks: ``return_attn`` (manual attention
 path; self ``[B, H, 12, 12]`` and cross ``[B, H, 12, W]`` per layer) and
@@ -54,12 +59,13 @@ from torch import Tensor
 
 from specdec_af.ldm.flow import cfg_combine, euler_sample
 from specdec_af.ldm.prefix_block import TimestepEmbedder
+from specdec_af.models.chunk_index import N_LAYERS_DEFAULT
 
 
 @dataclass
 class DiTConfig:
     d_latent: int = 128
-    n_tokens: int = 12
+    n_tokens: int = N_LAYERS_DEFAULT   # one token per traced block (GPT-2 12, Llama-3.2-1B 16)
     depth: int = 12
     d_model: int = 384
     n_heads: int = 6
@@ -69,6 +75,8 @@ class DiTConfig:
     ctx_len: int = 256       # condition window W (slot W-1 = x_T); D18: = seq_len
     self_attn_mask: str = "full"
     mask_prestart: bool = True  # D18; checkpoints saved before it load with False
+    trim_hidden_prefix: bool = False  # Llama conditioner: also drop the hidden slots before the first visible one
+    bucket_ctx_caps: tuple | None = None  # cross-attention K/V over span buckets (exact; None = all W slots)
 
     @classmethod
     def from_dict(cls, d: dict | None, **over) -> "DiTConfig":
@@ -117,10 +125,32 @@ class CrossAttention(nn.Module):
         self.v = nn.Linear(d_kv, d)
         self.out = nn.Linear(d, d)
 
-    def forward(self, x: Tensor, ctx: Tensor, key_mask: Tensor | None, return_attn: bool):
-        """``key_mask [B, W]`` bool (True = attend) or None."""
+    def forward(self, x: Tensor, ctx: Tensor, key_mask: Tensor | None, return_attn: bool,
+                caps: tuple[int, ...] | None = None):
+        """``key_mask [B, W]`` bool (True = attend) or None. ``caps``: the keys are a suffix of the window
+        (``key_mask[b] = j >= first_b``, true for both key rules here), so rows are bucketed by span length
+        and K/V are projected only over each bucket's last ``cap`` slots — exact, and the K/V projections
+        over all W slots otherwise dominate the DiT's cost."""
         B, S, d = x.shape
         W = ctx.shape[1]
+        if caps and key_mask is not None and not return_attn:
+            first = key_mask.int().argmax(1)
+            lens = W - first
+            out, lo = None, 0
+            for cap in sorted({min(c, W) for c in caps} | {W}):
+                sel = ((lens > lo) & (lens <= cap)).nonzero().squeeze(1)
+                lo = cap
+                if sel.numel() == 0:
+                    continue
+                cb, kb = ctx[sel][:, W - cap:], key_mask[sel][:, W - cap:]
+                qb = self.q(x[sel]).view(len(sel), S, self.h, -1).transpose(1, 2)
+                kk = self.k(cb).view(len(sel), cap, self.h, -1).transpose(1, 2)
+                vv = self.v(cb).view(len(sel), cap, self.h, -1).transpose(1, 2)
+                ob, _ = _attend(qb, kk, vv, kb[:, None, None, :], False)
+                if out is None:
+                    out = ob.new_zeros(B, self.h, S, ob.shape[-1])
+                out[sel] = ob
+            return self.out(out.transpose(1, 2).reshape(B, S, d)), None
         q = self.q(x).view(B, S, self.h, -1).transpose(1, 2)
         k = self.k(ctx).view(B, W, self.h, -1).transpose(1, 2)
         v = self.v(ctx).view(B, W, self.h, -1).transpose(1, 2)
@@ -152,11 +182,11 @@ class DiTBlock(nn.Module):
         self.adaLN = nn.Sequential(nn.SiLU(), nn.Linear(d, 6 * d))
 
     def forward(self, x: Tensor, c: Tensor, ctx: Tensor, mask: Tensor | None, return_attn: bool,
-                key_mask: Tensor | None = None):
+                key_mask: Tensor | None = None, caps: tuple[int, ...] | None = None):
         sh1, sc1, g1, sh2, sc2, g2 = self.adaLN(c).chunk(6, dim=-1)
         a, p_self = self.attn(_modulate(self.norm1(x), sh1, sc1), mask, return_attn)
         x = x + g1 * a
-        ca, p_cross = self.cross(self.norm2(x), ctx, key_mask, return_attn)
+        ca, p_cross = self.cross(self.norm2(x), ctx, key_mask, return_attn, caps)
         x = x + ca
         x = x + g2 * self.mlp(_modulate(self.norm3(x), sh2, sc2))
         return x, p_self, p_cross
@@ -167,6 +197,21 @@ def slot_exists(T: Tensor, null: Tensor, W: int) -> Tensor:
     null rows, whose T is dropped."""
     j = torch.arange(W, device=T.device)
     return (T[:, None] - (W - 1) + j >= 0) | null[:, None]
+
+
+def context_keys(T: Tensor, null: Tensor, visible: Tensor | None, W: int, *, mask_prestart: bool = True,
+                 trim_hidden_prefix: bool = False) -> Tensor | None:
+    """``[B, W]`` bool of the slots that are keys (encoder attention and DiT cross-attention), or None (all).
+
+    ``trim_hidden_prefix``: keys are the slots from the first visible one to x_T (slot W-1); a null row keeps
+    only x_T's [MASK] slot. The dropped slots are pre-start (absent) or hidden-before-everything, and carry no
+    information beyond their count, which the DiT's ``T`` embedding and slot embedding already give. Otherwise
+    D18 (:func:`slot_exists`, or None when ``mask_prestart`` is off)."""
+    if not trim_hidden_prefix:
+        return slot_exists(T, null, W) if mask_prestart else None
+    j = torch.arange(W, device=T.device)
+    first = torch.where(visible.any(-1), visible.int().argmax(-1), torch.full_like(T, W - 1))
+    return j[None] >= first[:, None]
 
 
 def _pool(ctx: Tensor, visible: Tensor | None) -> Tensor:
@@ -223,17 +268,23 @@ class LatentDiT(nn.Module):
             nn.init.zeros_(lin.bias)
 
     def forward(self, z_t: Tensor, t: Tensor, ctx: Tensor, T: Tensor, null: Tensor, *,
-                visible: Tensor | None = None, return_attn: bool = False, return_resid: bool = False):
+                visible: Tensor | None = None, key_mask: Tensor | None = None, return_attn: bool = False,
+                return_resid: bool = False):
         """``z_t [B, 12, d_latent]``, ``t [B, 12]`` (or ``[B]``), ``ctx [B, W, d_cond]``,
         ``T [B]`` long, ``null [B]`` bool, ``visible [B, W]`` bool (pooling mask; all slots if
-        None or none visible) → v ``[B, 12, d_latent]`` (+ aux dict if hooks requested)."""
+        None or none visible), ``key_mask [B, W]`` bool (None: derived from ``T`` / ``visible`` by
+        :func:`context_keys`) → v ``[B, 12, d_latent]`` (+ aux dict if hooks requested)."""
         B, n, _ = z_t.shape
         if ctx.shape[1] != self.cfg.ctx_len:
             raise ValueError(f"ctx window {ctx.shape[1]} != DiTConfig.ctx_len {self.cfg.ctx_len}")
         if t.dim() == 1:
             t = t[:, None].expand(B, n)
-        key_mask = slot_exists(T, null, self.cfg.ctx_len) if self.cfg.mask_prestart else None
-        if visible is None:
+        if key_mask is None:
+            key_mask = context_keys(T, null, visible, self.cfg.ctx_len, mask_prestart=self.cfg.mask_prestart,
+                                    trim_hidden_prefix=self.cfg.trim_hidden_prefix)
+        if self.cfg.trim_hidden_prefix:
+            visible = key_mask if visible is None else torch.where(null[:, None], key_mask, visible)  # null rows: their one key
+        elif visible is None:
             visible = key_mask  # no pooling mask given: pool over the slots that exist
         T_idx = torch.where(null, torch.full_like(T, self.cfg.n_positions), T)
         c = (self.t_embed(1000.0 * t.reshape(-1)).view(B, n, -1)
@@ -242,7 +293,7 @@ class LatentDiT(nn.Module):
         x = self.in_proj(z_t) + self.depth_embed
         aux = {"self_attn": [], "cross_attn": [], "resid": [x], "delta": []} if (return_attn or return_resid) else None
         for blk in self.blocks:
-            x_new, p_self, p_cross = blk(x, c, ctx, self.attn_mask, return_attn, key_mask)
+            x_new, p_self, p_cross = blk(x, c, ctx, self.attn_mask, return_attn, key_mask, self.cfg.bucket_ctx_caps)
             if aux is not None:
                 if return_attn:
                     aux["self_attn"].append(p_self)
@@ -269,17 +320,21 @@ class LatentLDM(nn.Module):
 
     def encode(self, cond: dict) -> Tensor:
         """Encoder states for ``cond``; pre-start slots are masked out of its attention (D18)."""
-        key_mask = None
-        if self.dit.cfg.mask_prestart:
-            key_mask = slot_exists(cond["T"], ~cond["visible"].any(-1), cond["ids"].shape[1])
+        key_mask = self.key_mask(cond)
         with torch.set_grad_enabled(torch.is_grad_enabled() and getattr(self.encoder, "trainable", False)):
             return self.encoder(cond["ids"], key_mask=key_mask)
+
+    def key_mask(self, cond: dict) -> Tensor | None:
+        c = self.dit.cfg
+        return context_keys(cond["T"], ~cond["visible"].any(-1), cond["visible"], cond["ids"].shape[1],
+                            mask_prestart=c.mask_prestart, trim_hidden_prefix=c.trim_hidden_prefix)
 
     def forward(self, z_t: Tensor, t: Tensor, cond: dict, *, ctx: Tensor | None = None,
                 dit: LatentDiT | None = None, **kw):
         ctx = self.encode(cond) if ctx is None else ctx
         null = ~cond["visible"].any(-1)
-        return (dit or self.dit)(z_t, t, ctx, cond["T"], null, visible=cond["visible"], **kw)
+        return (dit or self.dit)(z_t, t, ctx, cond["T"], null, visible=cond["visible"],
+                                 key_mask=self.key_mask(cond), **kw)
 
     def null_cond(self, cond: dict) -> dict:
         ids = torch.full_like(cond["ids"], self.mask_id)
