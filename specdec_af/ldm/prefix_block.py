@@ -1,5 +1,8 @@
 """rev-8 prefix encoder (D4 / P7): MDLM-OWT ``vocab_embed`` + DDiT block 0, frozen.
 
+(Llama-3.2-1B family: :class:`LlamaPrefixEncoder` at the end of this module replaces the MDLM
+encoder; the GPT-2 / MDLM path below is unchanged.)
+
 A pure-torch re-implementation of the DDiT block of
 ``kuleshov-group/mdlm-no_flashattn-fp32-owt`` (``modeling_mdlm_2.py``), whose
 HF remote code hard-imports ``flash_attn`` (no V100 build). Weights are read
@@ -32,6 +35,7 @@ accuracy.
 """
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -313,3 +317,263 @@ class MDLMFull(nn.Module):
             x = blk(x, cos, sin, self.c)
             hs.append(x)
         return self.output_layer(x, self.c), hs
+
+
+# ----------------------------------------------------------------------
+# Llama-3.2-1B conditioner (family ``llama32_1b``)
+# ----------------------------------------------------------------------
+
+LLAMA_REPO = "meta-llama/Llama-3.2-1B"
+LLAMA_MASK_ID = 128002          # <|reserved_special_token_0|>: never occurs in text; the id only marks slots
+LLAMA_BUCKET_CAPS = (16, 64, 128)
+
+
+def llama_inv_freq(head_dim: int, theta: float = 500_000.0, scaling: dict | None = None) -> Tensor:
+    """Llama-3 RoPE inverse frequencies (``rope_type="llama3"`` scaling when ``scaling`` is given)."""
+    inv = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
+    if not scaling or scaling.get("rope_type", scaling.get("type")) != "llama3":
+        return inv
+    f, lo, hi, orig = (float(scaling[k]) for k in ("factor", "low_freq_factor", "high_freq_factor",
+                                                   "original_max_position_embeddings"))
+    wl = 2 * math.pi / inv
+    scaled = torch.where(wl > orig / lo, inv / f, inv)
+    smooth = (orig / wl - lo) / (hi - lo)
+    mid = (1 - smooth) * inv / f + smooth * inv
+    return torch.where((wl >= orig / hi) & (wl <= orig / lo), mid, scaled)
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = x.float()
+        h = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + self.eps)
+        return self.weight * h.to(x.dtype)
+
+
+class _LlamaAttn(nn.Module):
+    def __init__(self, d: int, n_heads: int, n_kv: int, head_dim: int) -> None:
+        super().__init__()
+        self.h, self.kv, self.dh = n_heads, n_kv, head_dim
+        self.q_proj = nn.Linear(d, n_heads * head_dim, bias=False)
+        self.k_proj = nn.Linear(d, n_kv * head_dim, bias=False)
+        self.v_proj = nn.Linear(d, n_kv * head_dim, bias=False)
+        self.o_proj = nn.Linear(n_heads * head_dim, d, bias=False)
+
+
+class _LlamaMLP(nn.Module):
+    def __init__(self, d: int, ff: int) -> None:
+        super().__init__()
+        self.gate_proj = nn.Linear(d, ff, bias=False)
+        self.up_proj = nn.Linear(d, ff, bias=False)
+        self.down_proj = nn.Linear(ff, d, bias=False)
+
+
+class LlamaDecoderLayer(nn.Module):
+    """One Llama decoder layer, parameter names = HF ``model.layers.N.*`` (state loads as-is).
+    Attention goes through SDPA with an explicit boolean key mask; ``causal`` exists only for the
+    parity test against HF (the conditioner is bidirectional)."""
+
+    def __init__(self, d: int, n_heads: int, n_kv: int, head_dim: int, ff: int, eps: float) -> None:
+        super().__init__()
+        self.input_layernorm = RMSNorm(d, eps)
+        self.self_attn = _LlamaAttn(d, n_heads, n_kv, head_dim)
+        self.post_attention_layernorm = RMSNorm(d, eps)
+        self.mlp = _LlamaMLP(d, ff)
+
+    def forward(self, x: Tensor, cos: Tensor, sin: Tensor, key_mask: Tensor | None, causal: bool = False) -> Tensor:
+        a, (B, S, _) = self.self_attn, x.shape
+        h = self.input_layernorm(x)
+        q = a.q_proj(h).view(B, S, a.h, a.dh)
+        k = a.k_proj(h).view(B, S, a.kv, a.dh)
+        v = a.v_proj(h).view(B, S, a.kv, a.dh)
+        q, k = apply_rotary(q, cos, sin).to(v.dtype), apply_rotary(k, cos, sin).to(v.dtype)
+        if a.kv != a.h:
+            k, v = k.repeat_interleave(a.h // a.kv, dim=2), v.repeat_interleave(a.h // a.kv, dim=2)
+        m = None if key_mask is None else key_mask[:, None, None, :]
+        if causal:
+            c = torch.ones(S, S, dtype=torch.bool, device=x.device).tril()[None, None]
+            m = c if m is None else m & c
+        o = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=m)
+        x = x + a.o_proj(o.transpose(1, 2).reshape(B, S, a.h * a.dh))
+        h = self.post_attention_layernorm(x)
+        return x + self.mlp.down_proj(F.silu(self.mlp.gate_proj(h)) * self.mlp.up_proj(h))
+
+
+class LlamaPrefixEncoder(nn.Module):
+    """Llama conditioner for the LDM: frozen ``embed_tokens`` (+ one learned [MASK] vector) → the first
+    ``n_layers`` (2) Llama decoder layers, fine-tuned, **bidirectional** → ``RMSNorm`` → ``Linear`` to ``d_cond``.
+
+    ``ids [B, W]`` → ``[B, W, d_cond]``. MDLM / dLLM-style stochastic masking is the rev-8
+    :class:`~specdec_af.ldm.data.ConditionSampler` (p_null 0.10 / p_suffix 0.75 / p_holes 0.15, m-mixture bins,
+    holes_rate): slots hidden by the sampler carry ``mask_id`` and enter as the learned ``mask_embed`` (the
+    embedding table is never trained, and the id only marks the slot, so a reserved special token is safe). The
+    DiT therefore learns a JOINT prior over the prefix tokens: every visible subset is a condition, and the
+    all-mask window is the unconditional prior E = p(Z_T). Attention has no causal mask (RoPE is kept, so
+    slot order still reaches the layers); hidden slots are attended like tokens, as in MDLM training.
+
+    Keys: ``key_mask [B, W]`` bool (True = a key). Slots outside it (pre-start / pad, D18, and with
+    ``trim_hidden_prefix`` also the run of hidden slots before the first visible one) are dropped from every
+    layer's keys, and their output is exactly 0. **Cost**: rows are bucketed by their key span (always a suffix
+    of the window, ending at x_T) into length caps ``bucket_caps`` + W and each bucket is padded only to its
+    cap, so a row pays for roughly its visible span (RoPE is relative, so trimming leading slots is exact).
+    Layers are fp32 parameters; the token table is a bf16 non-persistent buffer (lossless: it is Llama's bf16
+    table) reloaded from the HF checkpoint, so our checkpoints hold only the trainable part.
+
+    The new head (``out_norm``, ``out_proj``) and ``mask_embed`` always train; the layers train iff
+    ``trainable`` (``lr_groups`` lets the trainer give the layers ``lr_mult``).
+    """
+
+    def __init__(self, *, vocab_size: int = 128256, d_model: int = 2048, n_heads: int = 32, n_kv_heads: int = 8,
+                 head_dim: int | None = None, d_ff: int = 8192, n_layers: int = 2, d_cond: int = 1024,
+                 rms_eps: float = 1e-5, rope_theta: float = 500_000.0, rope_scaling: dict | None = None,
+                 mask_id: int = LLAMA_MASK_ID, trainable: bool = True,
+                 bucket_caps: tuple[int, ...] = LLAMA_BUCKET_CAPS) -> None:
+        super().__init__()
+        if not 0 <= mask_id < vocab_size:
+            raise ValueError(f"mask_id={mask_id} outside the vocabulary [0, {vocab_size})")
+        self.d_model, self.hidden_dim, self.mask_id = d_model, d_cond, mask_id   # hidden_dim = output width (DiT d_cond)
+        self.n_layers, self.layers_trainable, self.bucket_caps = n_layers, trainable, tuple(bucket_caps)
+        self.head_dim = head_dim or d_model // n_heads
+        self.trainable = True                                       # the head and [MASK] vector always learn
+        self.register_buffer("embed_table", torch.zeros(vocab_size, d_model, dtype=torch.bfloat16), persistent=False)
+        self.mask_embed = nn.Parameter(torch.zeros(d_model))
+        self.layers = nn.ModuleList(LlamaDecoderLayer(d_model, n_heads, n_kv_heads, self.head_dim, d_ff, rms_eps)
+                                    for _ in range(n_layers))
+        self.out_norm = RMSNorm(d_model, rms_eps)
+        self.out_proj = nn.Linear(d_model, d_cond)
+        self.register_buffer("inv_freq", llama_inv_freq(self.head_dim, rope_theta, rope_scaling), persistent=False)
+        self.source: dict = {"init": "random"}
+        for p in self.layers.parameters():
+            p.requires_grad_(trainable)
+
+    # -- construction --------------------------------------------------
+
+    @classmethod
+    def random(cls, *, seed: int = 0, **kw) -> "LlamaPrefixEncoder":
+        enc = cls(**kw)
+        g = torch.Generator().manual_seed(seed)
+        with torch.no_grad():
+            enc.embed_table.copy_((torch.randn(enc.embed_table.shape, generator=g) * 0.02).to(torch.bfloat16))
+            for p in enc.parameters():
+                p.copy_(torch.randn(p.shape, generator=g) * 0.02)
+            for m in enc.modules():
+                if isinstance(m, RMSNorm):
+                    m.weight.fill_(1.0)
+            enc.mask_embed.copy_(enc.embed_table.float().mean(0))
+        enc.source = {"init": "random", "seed": seed}
+        return enc
+
+    @classmethod
+    def from_hf(cls, model, *, n_layers: int = 2, d_cond: int = 1024, mask_id: int = LLAMA_MASK_ID,
+                trainable: bool = True, seed: int = 0, **kw) -> "LlamaPrefixEncoder":
+        """From an HF ``LlamaForCausalLM`` (or its ``.model``): copies ``embed_tokens`` and layers ``0..n_layers-1``."""
+        base = getattr(model, "model", model)
+        tensors = {"embed_tokens.weight": base.embed_tokens.weight.detach()}
+        for i in range(n_layers):
+            tensors.update({f"layers.{i}.{k}": v for k, v in base.layers[i].state_dict().items()})
+        return cls._from_tensors(base.config, tensors, n_layers=n_layers, d_cond=d_cond, mask_id=mask_id,
+                                 trainable=trainable, seed=seed, source={"init": "hf_model"}, **kw)
+
+    @classmethod
+    def from_pretrained(cls, repo: str = LLAMA_REPO, *, path: Path | str | None = None, n_layers: int = 2,
+                        d_cond: int = 1024, mask_id: int = LLAMA_MASK_ID, trainable: bool = True, seed: int = 0,
+                        **kw) -> "LlamaPrefixEncoder":
+        """Reads only ``embed_tokens`` + the first layers from the checkpoint's safetensors (never the whole
+        model). ``path`` = a local snapshot dir; otherwise ``repo`` is fetched through ``huggingface_hub``."""
+        from safetensors import safe_open
+        from transformers import AutoConfig
+        if path is None:
+            from huggingface_hub import snapshot_download
+            path = snapshot_download(repo, allow_patterns=["*.json", "*.safetensors"])
+        path = Path(path)
+        cfg = AutoConfig.from_pretrained(str(path))
+        want = ["model.embed_tokens.weight"] + [f"model.layers.{i}." for i in range(n_layers)]
+        idx = path / "model.safetensors.index.json"
+        files = ({path / f for f in set(json.loads(idx.read_text())["weight_map"].values())} if idx.exists()
+                 else {path / "model.safetensors"})
+        tensors = {}
+        for f in sorted(files):
+            with safe_open(str(f), framework="pt") as sf:
+                for k in sf.keys():
+                    if any(k == w or k.startswith(w) for w in want):
+                        tensors[k.removeprefix("model.")] = sf.get_tensor(k)
+        return cls._from_tensors(cfg, tensors, n_layers=n_layers, d_cond=d_cond, mask_id=mask_id,
+                                 trainable=trainable, seed=seed, source={"init": "pretrained", "repo": repo,
+                                                                         "path": str(path)}, **kw)
+
+    @classmethod
+    def _from_tensors(cls, c, tensors: dict, *, n_layers: int, d_cond: int, mask_id: int, trainable: bool,
+                      seed: int, source: dict, **kw) -> "LlamaPrefixEncoder":
+        rp = getattr(c, "rope_parameters", None) or {}
+        enc = cls(vocab_size=c.vocab_size, d_model=c.hidden_size, n_heads=c.num_attention_heads,
+                  n_kv_heads=c.num_key_value_heads, head_dim=getattr(c, "head_dim", None),
+                  d_ff=c.intermediate_size, n_layers=n_layers, d_cond=d_cond, rms_eps=c.rms_norm_eps,
+                  rope_theta=float(rp.get("rope_theta") or getattr(c, "rope_theta", None) or 500_000.0),
+                  rope_scaling=getattr(c, "rope_scaling", None) or rp or None,
+                  mask_id=mask_id, trainable=trainable, **kw)
+        with torch.no_grad():
+            enc.embed_table.copy_(tensors["embed_tokens.weight"].to(torch.bfloat16))
+            enc.layers.load_state_dict({k[len("layers."):]: v.float() for k, v in tensors.items()
+                                        if k.startswith("layers.")})
+            g = torch.Generator().manual_seed(seed)
+            enc.out_proj.weight.copy_(torch.randn(enc.out_proj.weight.shape, generator=g) * 0.02)
+            enc.out_proj.bias.zero_()
+            # Reserved-token rows are untrained in Llama-3, so the [MASK] vector starts at the table mean.
+            enc.mask_embed.copy_(sum(enc.embed_table[i:i + 8192].float().sum(0) for i in range(0, c.vocab_size, 8192))
+                                 / c.vocab_size)
+        enc.source = {**source, "n_layers": n_layers, "mask_id": mask_id}
+        return enc
+
+    # -- training hooks ------------------------------------------------
+
+    def lr_groups(self) -> dict[str, list[nn.Parameter]]:
+        """``layers`` (pretrained, fine-tuned at ``lr_mult``) and ``new`` (head + [MASK] vector)."""
+        return {"layers": [p for p in self.layers.parameters() if p.requires_grad],
+                "new": [self.mask_embed, *self.out_norm.parameters(), *self.out_proj.parameters()]}
+
+    def checkpoint_state(self) -> dict:
+        return self.state_dict()          # the frozen table is a non-persistent buffer: not included
+
+    def load_checkpoint_state(self, sd: dict) -> None:
+        self.load_state_dict(sd)
+
+    # -- forward -------------------------------------------------------
+
+    def _run(self, ids: Tensor, key_mask: Tensor, causal: bool) -> Tensor:
+        S = ids.shape[1]
+        ang = torch.outer(torch.arange(S, device=ids.device).float(), self.inv_freq)
+        cos, sin = ang.cos(), ang.sin()
+        emb = F.embedding(ids, self.embed_table).float()
+        x = torch.where((ids == self.mask_id)[..., None], self.mask_embed.float(), emb)   # always in the graph
+        for layer in self.layers:
+            x = layer(x, cos, sin, key_mask, causal)
+        return self.out_proj(self.out_norm(x))
+
+    def forward(self, ids: Tensor, key_mask: Tensor | None = None, *, causal: bool = False,
+                bucket: bool = True) -> Tensor:
+        """``ids [B, W]`` long, ``key_mask [B, W]`` bool (None = all slots; x_T's slot is always a key) →
+        ``[B, W, d_cond]`` (0 at non-key slots). ``bucket=False`` runs one full-W pass (reference)."""
+        B, W = ids.shape
+        km = torch.ones_like(ids, dtype=torch.bool) if key_mask is None else key_mask.clone()
+        km[:, -1] = True
+        if not bucket:
+            return self._run(ids, km, causal) * km[..., None]
+        first = km.int().argmax(1)                  # slots before it are not keys
+        lens = W - first
+        j = torch.arange(W, device=ids.device)
+        out, lo = None, 0
+        for cap in sorted({min(c, W) for c in self.bucket_caps} | {W}):
+            sel = ((lens > lo) & (lens <= cap)).nonzero().squeeze(1)
+            lo = cap
+            if sel.numel() == 0:
+                continue
+            kb = km[sel][:, W - cap:] & (j[W - cap:][None] >= first[sel, None])
+            h = self._run(ids[sel][:, W - cap:], kb, causal) * kb[..., None]
+            if out is None:
+                out = h.new_zeros(B, W, h.shape[-1])
+            out[sel, W - cap:] = h
+        return out

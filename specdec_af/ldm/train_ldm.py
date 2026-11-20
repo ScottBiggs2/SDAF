@@ -25,6 +25,26 @@ Outputs under ``${output_dir}/ldm/{run_name}/``:
   - ``checkpoints/step_NNNNNN.pt``, ``checkpoints/final.pt`` — format ``ldm_v1`` (resumable)
   - ``training_summary.json``
 
+**Llama-3.2-1B family** (``SPECDEC_FAMILY=llama32_1b``; encoder ``type: llama_layers``): the conditioner is
+:class:`~specdec_af.ldm.prefix_block.LlamaPrefixEncoder` (frozen Llama embeddings + a learned [MASK] vector + the
+first two Llama layers, fine-tuned at ``encoder.lr_mult`` × the DiT lr, bidirectional). **Plain DiT** (the
+Llama-1B recipe): ``objective: flow`` with ``loss_weights.terminal_logit_kl: 0`` needs no ``lm_head`` and no
+teacher logits on the training path (only rank 0's in-flight eval holds a head, shared with the producer).
+
+**DDP** (``torchrun --nproc_per_node=8 -m specdec_af.ldm.train_ldm``; helpers in :mod:`specdec_af.utils.dist`):
+``batch_size`` is per rank, global batch = ``batch_size × world``; each rank owns its stream
+(``rank`` / ``world``) and draws conditions / t / ε keyed by ``(cursor, rank)``. The DiT + trainable conditioner
+are DDP-wrapped (fp32 params, bf16 autocast). **EMA**: every rank updates its own EMA copy from the (identical,
+all-reduced) weights with the same fp32 ops, so the copies stay in sync without communication; rank 0 alone
+writes checkpoints / W&B / validation / in-flight evals. Resume checks the geometry (world, per-rank batch);
+``max_wall_seconds`` is agreed across ranks by an all-reduce(max) every 10 steps. ``world = 1`` is the
+single-process path exactly.
+
+Checkpoints (``checkpoint.policy: true``, :mod:`specdec_af.utils.ckpt_policy`): resume checkpoints every
+``every_minutes`` of wall time rotating the last ``keep_last``, milestone model + EMA checkpoints
+(``milestone_NNNpct.pt``) kept forever, ``final.pt`` and a manifest. Otherwise the legacy
+``checkpoint_every_steps`` applies.
+
 Usage::
 
     # Overfit smoke (Stage 4): 1,024 rows, suffix m = W-1 only
@@ -39,12 +59,14 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
 from specdec_af.ldm.data import (
@@ -62,7 +84,16 @@ from specdec_af.ldm.data import (
 )
 from specdec_af.ldm.dit import DiTConfig, LatentDiT, LatentLDM, count_params
 from specdec_af.ldm.flow import interpolate, logit_normal_t, mse_per_sample, rf_loss, velocity_target, x0_hat
-from specdec_af.ldm.prefix_block import MDLM_REPO, MDLM_REVISION, MDLMBlock0Encoder
+from specdec_af.ldm.prefix_block import (
+    LLAMA_BUCKET_CAPS,
+    LLAMA_MASK_ID,
+    LLAMA_REPO,
+    MDLM_REPO,
+    MDLM_REVISION,
+    LlamaPrefixEncoder,
+    MDLMBlock0Encoder,
+)
+from specdec_af.models.family import SPEC
 from specdec_af.training.schedule import LR_SCHEDULES, lr_factor
 from specdec_af.training.train import (
     CSVLogger,
@@ -72,12 +103,55 @@ from specdec_af.training.train import (
     find_resume_checkpoint,
 )
 from specdec_af.utils.config import expand_env, file_sha256, load_config, pick_device
+from specdec_af.utils import dist as D
 from specdec_af.utils.precision import PRECISIONS, autocast
+
+try:
+    from specdec_af.utils.ckpt_policy import CheckpointPolicy, sha256_file, write_manifest
+except ImportError:   # fallback stub until the shared module (VAE-trainer package) merges; same API
+    import hashlib
+
+    class CheckpointPolicy:
+        """Resume checkpoints every ``every_minutes`` of wall time (rotating the last ``keep_last``) +
+        milestone fractions of ``total_steps`` (each reported once)."""
+
+        def __init__(self, run_dir, keep_last: int = 3, every_minutes: float = 30.0,
+                     milestone_fracs=(), total_steps: int = 0) -> None:
+            self.dir, self.keep_last, self.every = Path(run_dir) / "checkpoints", keep_last, every_minutes * 60.0
+            self.fracs, self.total, self._last, self._done = tuple(milestone_fracs), int(total_steps), time.time(), set()
+
+        def should_save_resume(self, step: int, now: float) -> bool:
+            if now - self._last >= self.every:
+                self._last = now
+                return True
+            return False
+
+        def milestones_due(self, step: int) -> list[float]:
+            due = [f for f in self.fracs if f not in self._done and step >= max(1, int(np.ceil(f * self.total)))]
+            self._done.update(due)
+            return due
+
+        def rotate(self) -> None:
+            for old in sorted(self.dir.glob("step_*.pt"))[:-self.keep_last]:
+                old.unlink()
+
+    def sha256_file(path) -> str:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for blk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(blk)
+        return h.hexdigest()
+
+    def write_manifest(run_dir, **info) -> Path:
+        out = Path(run_dir) / "manifest.json"
+        out.write_text(json.dumps(info, indent=2, default=str))
+        return out
 
 FORMAT = "ldm_v1"
 _TAG_NOISE, _TAG_VAL = 20, 21
 T_BUCKETS = ((0.0, 0.1), (0.1, 0.3), (0.3, 0.7), (0.7, 1.0001))
-DIT_SIZES = {"S": {"depth": 12, "d_model": 384, "n_heads": 6}, "B": {"depth": 12, "d_model": 768, "n_heads": 12}}
+DIT_SIZES = {"S": {"depth": 12, "d_model": 384, "n_heads": 6}, "B": {"depth": 12, "d_model": 768, "n_heads": 12},
+             "L": {"depth": 24, "d_model": 1024, "n_heads": 16}}
 CONDITION_PRESETS = {
     "default": {},
     "full": {"p_null": 0.0, "p_suffix": 1.0, "p_holes": 0.0, "m_mixture": [[-1, -1, 1.0]]},  # overfit smoke
@@ -124,6 +198,7 @@ class LDMTrainConfig:
     loss_weights: dict = field(default_factory=dict)      # scale-2: {block: {11: 4}, terminal_logit_kl: λ, head_t_power}
     lr_schedule: str = "constant"          # scale-2: "constant" | "cosine" (to lr_min_ratio · lr at n_steps)
     lr_min_ratio: float = 0.1
+    checkpoint: dict = field(default_factory=dict)  # {policy, keep_last, every_minutes, milestone_fracs} (see docstring)
 
     @classmethod
     def from_raw(cls, raw_cfg: dict, **over) -> "LDMTrainConfig":
@@ -131,7 +206,7 @@ class LDMTrainConfig:
         ldm = raw_cfg.get("ldm", {})
         kw = {k: ldm[k] for k in ("latents_dir", "vae_checkpoint", "data_source", "z_source", "train_half",
                                   "max_train_rows", "val_positions", "condition", "encoder", "dit", "flow",
-                                  "sampler", "objective", "latent_interface", "loss_weights") if k in ldm}
+                                  "sampler", "objective", "latent_interface", "loss_weights", "checkpoint") if k in ldm}
         kw.update({k: v for k, v in (ldm.get("training") or {}).items() if k in cls.__dataclass_fields__})
         for k in ("latents_dir", "vae_checkpoint"):
             if kw.get(k):
@@ -144,7 +219,19 @@ class LDMTrainConfig:
 # Construction
 # ----------------------------------------------------------------------
 
-def build_encoder(enc_cfg: dict) -> MDLMBlock0Encoder:
+def build_encoder(enc_cfg: dict, mask_id: int | None = None):
+    """MDLM block encoder (default) or, ``type: llama_layers``, the Llama conditioner (``n_layers``, ``d_cond``,
+    ``mask_id``, ``trainable``; ``init: pretrained`` reads embed + first layers from ``repo`` / ``path``)."""
+    if enc_cfg.get("type", "mdlm") == "llama_layers":
+        kw = dict(n_layers=int(enc_cfg.get("n_layers", 2)), d_cond=int(enc_cfg.get("d_cond", 1024)),
+                  mask_id=int(enc_cfg.get("mask_id", mask_id if mask_id is not None else LLAMA_MASK_ID)),
+                  trainable=bool(enc_cfg.get("trainable", True)))
+        if enc_cfg.get("init", "pretrained") == "pretrained":
+            return LlamaPrefixEncoder.from_pretrained(enc_cfg.get("repo", LLAMA_REPO), path=enc_cfg.get("path"),
+                                                      seed=int(enc_cfg.get("seed", 0)), **kw)
+        dims = {k: enc_cfg[k] for k in ("vocab_size", "d_model", "n_heads", "n_kv_heads", "head_dim", "d_ff",
+                                        "rope_theta") if k in enc_cfg}
+        return LlamaPrefixEncoder.random(seed=int(enc_cfg.get("seed", 0)), **dims, **kw)
     n_blocks = int(enc_cfg.get("n_blocks", 1))
     if enc_cfg.get("init", "pretrained") == "pretrained":
         return MDLMBlock0Encoder.from_pretrained(enc_cfg.get("repo", MDLM_REPO), enc_cfg.get("revision", MDLM_REVISION),
@@ -159,10 +246,15 @@ def build_encoder(enc_cfg: dict) -> MDLMBlock0Encoder:
 
 
 def build_ldm(cfg: LDMTrainConfig, *, d_latent: int, n_positions: int) -> LatentLDM:
-    enc = build_encoder(cfg.encoder)
     ccfg = ConditionConfig.from_dict(cfg.condition)
+    enc = build_encoder(cfg.encoder, ccfg.mask_id)
+    if isinstance(enc, LlamaPrefixEncoder) and enc.mask_id != ccfg.mask_id:
+        raise ValueError(f"encoder.mask_id={enc.mask_id} != condition.mask_id={ccfg.mask_id}")
+    llama = isinstance(enc, LlamaPrefixEncoder)   # Llama: also drop the hidden slots before the first visible one
     dit = LatentDiT(DiTConfig.from_dict(cfg.dit, d_latent=d_latent, d_cond=enc.hidden_dim, n_positions=n_positions,
-                                        ctx_len=ccfg.W))
+                                        ctx_len=ccfg.W, **({} if "trim_hidden_prefix" in cfg.dit
+                                                          else {"trim_hidden_prefix": llama,
+                                                                "bucket_ctx_caps": LLAMA_BUCKET_CAPS if llama else None})))
     return LatentLDM(enc, dit, mask_id=ccfg.mask_id, objective=cfg.objective)
 
 
@@ -175,6 +267,7 @@ def flow_weights(cfg: LDMTrainConfig, ldm: LatentLDM) -> torch.Tensor | None:
     spec = (cfg.loss_weights or {}).get("block") or {}
     blk = torch.ones(n)
     for k, v in (spec.items() if isinstance(spec, dict) else enumerate(spec)):
+        k = n - 1 if k == "terminal" else k   # "terminal" = TERMINAL_BLOCK (the last block)
         if not 0 <= int(k) < n:
             raise ValueError(f"loss_weights.block: block {k} outside [0, {n})")
         blk[int(k)] = float(v)
@@ -316,8 +409,7 @@ class Validator:
 
 def _ema_update(ema: torch.nn.Module, model: torch.nn.Module, decay: float) -> None:
     with torch.no_grad():
-        for pe, pm in zip(ema.parameters(), model.parameters()):
-            pe.lerp_(pm, 1.0 - decay)
+        torch._foreach_lerp_(list(ema.parameters()), list(model.parameters()), 1.0 - decay)
         for be, bm in zip(ema.buffers(), model.buffers()):
             be.copy_(bm)
 
@@ -328,7 +420,8 @@ def save_ldm_checkpoint(path: Path, *, ldm: LatentLDM, ema: LatentDiT, step: int
         "format": FORMAT, "step": int(step), "config": asdict(cfg), "dit_config": asdict(ldm.dit.cfg),
         "dit": ldm.dit.state_dict(), "ema": ema.state_dict(),
         "encoder_source": ldm.encoder.source,
-        "encoder": ldm.encoder.state_dict() if ldm.encoder.trainable else None,
+        "encoder": ((ldm.encoder.checkpoint_state() if hasattr(ldm.encoder, "checkpoint_state")
+                     else ldm.encoder.state_dict()) if ldm.encoder.trainable else None),
         "latents": ldm.latents.state_dict(),
         **meta,
     }
@@ -347,9 +440,9 @@ def load_ldm_checkpoint(path: Path | str, *, device="cpu") -> dict:
     if state.get("format") != FORMAT:
         raise ValueError(f"{path}: format={state.get('format')!r}, expected {FORMAT!r}")
     cfg = LDMTrainConfig(**state["config"])
-    enc = build_encoder(cfg.encoder)
+    enc = build_encoder(cfg.encoder, ConditionConfig.from_dict(cfg.condition).mask_id)
     if state.get("encoder") is not None:
-        enc.load_state_dict(state["encoder"])
+        (enc.load_checkpoint_state if hasattr(enc, "load_checkpoint_state") else enc.load_state_dict)(state["encoder"])
     dcfg = DiTConfig(**{"mask_prestart": False, **state["dit_config"]})  # pre-D18 checkpoints
     dit, ema = LatentDiT(dcfg), LatentDiT(dcfg)
     dit.load_state_dict(state["dit"])
@@ -362,14 +455,100 @@ def load_ldm_checkpoint(path: Path | str, *, device="cpu") -> dict:
             "config": cfg, "train_state": state.get("train_state"), "raw": state}
 
 
+def _p(*a, **k) -> None:
+    """``print`` on rank 0 only."""
+    if D.is_main():
+        print(*a, **k)
+
+
+def check_wandb_login(project: str | None, require: bool) -> None:
+    """``logging.require_wandb``: an online run with no W&B login fails at startup, not hours in (a missing
+    key would otherwise degrade silently to "wandb disabled"). ``WANDB_MODE=offline|disabled`` is exempt."""
+    if not project or not require or os.environ.get("WANDB_MODE", "online") in ("offline", "disabled", "dryrun"):
+        return
+    key = os.environ.get("WANDB_API_KEY")
+    if not key:
+        try:
+            import netrc
+            key = (netrc.netrc().authenticators("api.wandb.ai") or (None, None, None))[2]
+        except (OSError, netrc.NetrcParseError):
+            key = None
+    if not key:
+        raise SystemExit("logging.require_wandb is set but there is no W&B login (run `wandb login`, export "
+                         "WANDB_API_KEY, or set WANDB_MODE=offline)")
+
+
+def _alert(wb: WandbLogger, title: str, text: str) -> None:
+    """``wandb.alert`` (e-mail / Slack per the user's W&B settings); never raises."""
+    try:
+        if wb.run is not None:
+            wb.run.alert(title=title, text=text)
+    except Exception as e:
+        print(f"  WARN: wandb alert failed ({type(e).__name__}: {e})", flush=True)
+
+
+def _load_lm_head(device) -> torch.nn.Module:
+    """Frozen ``lm_head`` of the active family's LM (in-flight true-text top-1 / ppl; static data only, the
+    stream path reuses the producer's model)."""
+    if SPEC.name == "gpt2":
+        from specdec_af.training.overfit_sweep import load_lm_head_only
+        return load_lm_head_only(device=device)
+    from huggingface_hub import snapshot_download
+    from safetensors import safe_open
+    path = Path(snapshot_download(SPEC.hf_name, allow_patterns=["*.json", "*.safetensors"]))
+    idx = path / "model.safetensors.index.json"
+    f = path / (json.loads(idx.read_text())["weight_map"]["model.embed_tokens.weight"] if idx.exists()
+                else "model.safetensors")
+    with safe_open(str(f), framework="pt") as sf:
+        w = sf.get_tensor("model.embed_tokens.weight")      # tied with lm_head in Llama-3.2-1B
+    head = torch.nn.Linear(w.shape[1], w.shape[0], bias=False)
+    head.weight.data = w.float()
+    return head.to(device).eval().requires_grad_(False)
+
+
+@torch.no_grad()
+def save_sample_image(ldm: LatentLDM, dit: LatentDiT, batch: dict, path: Path, *, n: int = 4, steps: int = 25,
+                      seed: int = 0) -> Path | None:
+    """Real vs sampled latents ``[n_tokens, d_latent]`` of the first ``n`` rows of a conditioned batch (raw VAE
+    coordinates, shared colour scale per row), PNG at ``path``; None if matplotlib is missing."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+    B = batch["z0"].shape[0]
+    sub = {k: v[:n] for k, v in batch.items() if torch.is_tensor(v) and v.shape[:1] == (B,)}
+    noise = torch.randn(sub["z0"].shape, generator=torch.Generator().manual_seed(seed)).to(sub["z0"].device)
+    x = ldm.sample(sub, noise, steps=steps, dit=dit).float().cpu()
+    z0 = sub["z0"].float().cpu()
+    n = z0.shape[0]
+    fig, axes = plt.subplots(n, 2, figsize=(11, 1.7 * n), squeeze=False)
+    for i in range(n):
+        lim = float(3 * z0[i].std().clamp_min(1e-6))
+        cos = F.cosine_similarity(x[i].flatten(), z0[i].flatten(), dim=0).item()
+        for j, (img, name) in enumerate(((z0[i], "real μ"), (x[i], f"sample (cos {cos:.2f})"))):
+            axes[i, j].imshow(img.numpy(), aspect="auto", cmap="RdBu_r", vmin=-lim, vmax=lim)
+            axes[i, j].set_title(f"{name}  m={int(sub['m'][i])} regime={int(sub['regime'][i])}", fontsize=7)
+            axes[i, j].set_xticks([])
+            axes[i, j].set_ylabel("block", fontsize=6)
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=90)
+    plt.close(fig)
+    return path
+
+
 # ----------------------------------------------------------------------
 # Training
 # ----------------------------------------------------------------------
 
-def build_train_source(cfg: LDMTrainConfig, table: LatentTable, cache_dir: Path, *, device, gpt2=None):
+def build_train_source(cfg: LDMTrainConfig, table: LatentTable, cache_dir: Path, *, device, gpt2=None,
+                       rank: int = 0, world: int = 1):
     if cfg.data_source == "static":
         rows = table.train_rows(half=cfg.train_half, max_rows=cfg.max_train_rows)
-        return StaticLatentBatches(table, rows, batch_size=cfg.batch_size, seed=cfg.seed, device=device), None
+        return StaticLatentBatches(table, rows, batch_size=cfg.batch_size, seed=cfg.seed, device=device,
+                                   rank=rank, world=world), None
     if cfg.data_source == "stream":
         if cfg.max_train_rows is not None:
             raise ValueError("max_train_rows applies to data_source='static' only")
@@ -378,47 +557,68 @@ def build_train_source(cfg: LDMTrainConfig, table: LatentTable, cache_dir: Path,
         if want is not None and file_sha256(cfg.vae_checkpoint) != want:
             raise ValueError(f"vae_checkpoint {cfg.vae_checkpoint} is not the VAE that wrote {cfg.latents_dir}")
         return build_stream_batches(cfg, cache_dir, device=device, gpt2=gpt2,
-                                    expect_d_latent=int(table.mu.shape[-1]))
+                                    expect_d_latent=int(table.mu.shape[-1]), rank=rank, world=world)
     raise ValueError(f"data_source={cfg.data_source!r}; expected 'stream' or 'static'")
+
+
+def _any_rank(flag: bool, device) -> bool:
+    """All-reduce(max) of a bool across ranks (identity when not distributed)."""
+    if not D.is_distributed():
+        return flag
+    t = torch.tensor(float(flag), device=device)
+    dist.all_reduce(t, op=dist.ReduceOp.MAX)
+    return bool(t.item())
 
 
 def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device: torch.device,
               resume_from: Path | str | None = None, gpt2=None) -> dict:
+    rank, world = D.rank(), D.world_size()
+    main = D.is_main()
+    gbs = cfg.batch_size * world                     # global batch (positions per optimizer step)
     output_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = output_dir / "checkpoints"
     ckpt_dir.mkdir(exist_ok=True)
     if resume_from == "auto":
         resume_from = find_resume_checkpoint(ckpt_dir)
-        print(f"resume=auto → {resume_from or '(none; fresh start)'}", flush=True)
+        _p(f"resume=auto → {resume_from or '(none; fresh start)'}", flush=True)
     resume_path = Path(resume_from) if resume_from else None
 
-    table = LatentTable(cfg.latents_dir, cache_dir)
+    table = LatentTable(cfg.latents_dir, cache_dir, mmap=world > 1)   # ranks share the export through the page cache
     cfg.condition = resolve_window(cfg.condition, table.seq_len)  # D18: W = GPT-2 context (saved resolved)
     stream_len = (cfg.stream or {}).get("seq_len")
     if cfg.data_source == "stream" and stream_len is not None and int(stream_len) != table.seq_len:
         raise ValueError(f"stream seq_len={stream_len} != latent table seq_len={table.seq_len}")
     sampler = ConditionSampler(ConditionConfig.from_dict(cfg.condition))
-    train_src, producer = build_train_source(cfg, table, cache_dir, device=device, gpt2=gpt2)
+    train_src, producer = build_train_source(cfg, table, cache_dir, device=device, gpt2=gpt2, rank=rank, world=world)
     val_rows = table.eval_rows(cfg.val_positions)[:cfg.val_max_positions]
-    validator = Validator(table, val_rows, sampler, cfg, device)
+    validator = Validator(table, val_rows, sampler, cfg, device) if main else None   # rank 0 validates
     steps_per_epoch = train_src.batches_per_epoch
-    print(f"data={cfg.data_source} z_source={cfg.z_source} half={cfg.train_half}  "
-          f"train items/epoch={train_src.n_items} steps/epoch={steps_per_epoch}  val positions={validator.n}", flush=True)
+    _p(f"data={cfg.data_source} z_source={cfg.z_source} half={cfg.train_half}  "
+       f"train items/epoch={train_src.n_items} steps/epoch={steps_per_epoch}  val positions={len(val_rows)}  "
+       f"world={world} per-rank batch={cfg.batch_size} global batch={gbs}", flush=True)
 
     torch.manual_seed(cfg.seed)
     ldm = build_ldm(cfg, d_latent=int(table.mu.shape[-1]), n_positions=table.seq_len).to(device)
     ema = copy.deepcopy(ldm.dit).requires_grad_(False).eval()
     params = [p for p in ldm.parameters() if p.requires_grad]
     n_params = count_params(ldm.dit)
-    print(f"DiT params: {n_params:,}  encoder: {count_params(ldm.encoder):,} "
-          f"({'trainable' if ldm.encoder.trainable else 'frozen'}, {ldm.encoder.source})  "
-          f"objective={cfg.objective}", flush=True)
-    # A trainable encoder gets its own LR (encoder.lr_mult × lr, scale-2: 0.1); the schedule scales both.
-    enc_params = [p for p in ldm.encoder.parameters() if p.requires_grad]
+    n_enc = count_params(ldm.encoder, trainable_only=True)
+    _p(f"DiT params: {n_params:,}  encoder: {count_params(ldm.encoder):,} (trainable {n_enc:,}; "
+       f"{ldm.encoder.source})  d_cond={ldm.encoder.hidden_dim}  n_tokens={ldm.dit.cfg.n_tokens}  "
+       f"objective={cfg.objective}", flush=True)
+    # A trainable encoder gets its own LR (encoder.lr_mult × lr, scale-2: 0.1); the schedule scales every group.
+    # The Llama conditioner has two: its pretrained layers (lr_mult) and the new head + [MASK] vector (new_lr_mult).
     dit_params = [p for p in ldm.dit.parameters() if p.requires_grad]
     groups = [{"params": dit_params, "lr": cfg.lr}]
-    if enc_params:
-        groups.append({"params": enc_params, "lr": cfg.lr * float(cfg.encoder.get("lr_mult", 1.0))})
+    if hasattr(ldm.encoder, "lr_groups"):
+        g = ldm.encoder.lr_groups()
+        if g["layers"]:
+            groups.append({"params": g["layers"], "lr": cfg.lr * float(cfg.encoder.get("lr_mult", 1.0))})
+        groups.append({"params": g["new"], "lr": cfg.lr * float(cfg.encoder.get("new_lr_mult", 1.0))})
+    else:
+        enc_params = [p for p in ldm.encoder.parameters() if p.requires_grad]
+        if enc_params:
+            groups.append({"params": enc_params, "lr": cfg.lr * float(cfg.encoder.get("lr_mult", 1.0))})
     opt = torch.optim.AdamW(groups, lr=cfg.lr, weight_decay=cfg.weight_decay)
     warm = max(1, cfg.lr_warmup_steps)
     scheduler = torch.optim.lr_scheduler.LambdaLR(
@@ -428,7 +628,9 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
     step, epoch, batch_in_epoch = 0, 0, 0
     val_history: list[dict] = []
     prior_wall = 0.0
-    meta = {"vae_checkpoint": cfg.vae_checkpoint, "latents_dir": cfg.latents_dir, "cache_dir": str(cache_dir)}
+    geometry = {"world": world, "per_rank_batch": cfg.batch_size, "global_batch": gbs}
+    meta = {"vae_checkpoint": cfg.vae_checkpoint, "latents_dir": cfg.latents_dir, "cache_dir": str(cache_dir),
+            "geometry": geometry}
     if resume_path is not None:
         ck = load_ldm_checkpoint(resume_path, device=device)
         ts = ck["train_state"]
@@ -438,6 +640,10 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
                   "latent_interface", "loss_weights", "lr_schedule"):
             if getattr(ck["config"], k) != getattr(cfg, k):
                 raise ValueError(f"resume {k} mismatch: ckpt={getattr(ck['config'], k)} cfg={getattr(cfg, k)}")
+        old = ck["raw"].get("geometry") or {"world": 1, "per_rank_batch": ck["config"].batch_size}
+        if old["world"] != world or old["per_rank_batch"] != cfg.batch_size:   # the data cursor depends on it
+            raise ValueError(f"resume geometry mismatch: ckpt world={old['world']} per-rank batch="
+                             f"{old['per_rank_batch']}, now world={world} per-rank batch={cfg.batch_size}")
         ldm.dit.load_state_dict(ck["ldm"].dit.state_dict())
         ldm.latents.load_state_dict(ck["ldm"].latents.state_dict())
         if ldm.encoder.trainable:
@@ -450,10 +656,15 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
         prior_wall = float(ts.get("wall_seconds", 0.0))
         meta["vae_sha256"] = ck["raw"].get("vae_sha256")
         _restore_rng(ts["rng"])
-        print(f"resumed from {resume_path}: step={step} epoch={epoch} batch_in_epoch={batch_in_epoch}", flush=True)
+        del ck
+        _p(f"resumed from {resume_path}: step={step} epoch={epoch} batch_in_epoch={batch_in_epoch}", flush=True)
     else:
         meta["vae_sha256"] = file_sha256(cfg.vae_checkpoint)
-        fit = fit_latent_interface(cfg, ldm, table)
+        # Rank 0 fits the latent interface; the (small) buffers are broadcast so every rank standardizes identically.
+        fit = fit_latent_interface(cfg, ldm, table) if main else None
+        if world > 1:
+            sd, fit = D.broadcast_object(({k: v.cpu() for k, v in ldm.latents.state_dict().items()}, fit))
+            ldm.latents.load_state_dict(sd)
         if fit is not None:
             meta["latent_interface_fit"] = fit
     fw = flow_weights(cfg, ldm)
@@ -463,29 +674,55 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
         if cfg.objective != "flow":
             raise ValueError("terminal_logit_kl needs objective='flow' (it uses the x₀ estimate)")
         from specdec_af.training.checkpoint import load_vae_checkpoint
-        if producer is not None:
-            head_lm = producer.model.lm_head
-        else:
-            from specdec_af.training.overfit_sweep import load_lm_head_only
-            head_lm = load_lm_head_only(device=device)
+        head_lm = producer.model.lm_head if producer is not None else _load_lm_head(device)
         hv = load_vae_checkpoint(cfg.vae_checkpoint, device=device)
         head = HeadLoss(hv["vae"].eval(), hv["chunk_norm"].to(device), hv["mode"], head_lm,
                         t_power=float(cfg.loss_weights.get("head_t_power", 2.0)))
-    print(f"loss: objective={cfg.objective}  block/dim weights={'on' if fw is not None else 'off'}  "
-          f"terminal_logit_kl={lam}  lr_schedule={cfg.lr_schedule}", flush=True)
+    _p(f"loss: objective={cfg.objective}  block/dim weights={'on' if fw is not None else 'off'}  "
+       f"terminal_logit_kl={lam}{'  (plain DiT: no lm_head / teacher logits on the training path)' if lam == 0 else ''}"
+       f"  lr_schedule={cfg.lr_schedule}  precision={cfg.precision}", flush=True)
     ldm.dit.train()
+    # Single-forward DDP over the DiT + trainable conditioner. Buffers (latent interface) are static and set
+    # identically on every rank, so no per-step buffer broadcast.
+    model = ldm
+    if world > 1:
+        model = torch.nn.parallel.DistributedDataParallel(
+            ldm, device_ids=[device.index] if device.type == "cuda" else None, find_unused_parameters=False,
+            broadcast_buffers=False)
+
+    ck_cfg = cfg.checkpoint or {}
+    policy = None
+    if ck_cfg.get("policy"):
+        policy = CheckpointPolicy(output_dir, keep_last=int(ck_cfg.get("keep_last", 3)),
+                                  every_minutes=float(ck_cfg.get("every_minutes", 30)),
+                                  milestone_fracs=tuple(ck_cfg.get("milestone_fracs", (0.01, 0.1, 0.2, 0.3, 0.4, 0.5,
+                                                                                        0.6, 0.7, 0.8, 0.9))),
+                                  total_steps=cfg.n_steps)
 
     t0 = time.time()
+    win = {"dirty": False}   # a validation / checkpoint / in-flight eval ran inside the current throughput window
 
     def _train_state() -> dict:
         return {"optimizer": opt.state_dict(), "scheduler": scheduler.state_dict(), "epoch": epoch,
                 "batch_in_epoch": batch_in_epoch, "rng": _capture_rng(), "val_history": val_history,
                 "wall_seconds": prior_wall + (time.time() - t0)}
 
-    def _save(path: Path) -> None:
-        save_ldm_checkpoint(path, ldm=ldm, ema=ema, step=step, cfg=cfg, meta=meta, train_state=_train_state())
+    def _save(path: Path, *, resume: bool = True) -> None:
+        """Rank 0 only. ``resume=False`` = model + EMA only (milestones)."""
+        if not main:
+            return
+        save_ldm_checkpoint(path, ldm=ldm, ema=ema, step=step, cfg=cfg, meta=meta,
+                            train_state=_train_state() if resume else None)
+        win["dirty"] = True
 
-    def _validate() -> dict:
+    wb = WandbLogger(cfg.wandb_project if main else None, entity=cfg.wandb_entity, run_dir=output_dir,
+                     run_name=output_dir.name,
+                     config={**asdict(cfg), "n_params": n_params, "n_params_encoder_trainable": n_enc,
+                             "steps_per_epoch": steps_per_epoch, **geometry})
+
+    def _validate() -> dict | None:
+        if not main:
+            return None
         ldm.dit.eval()
         v = {"step": step, **{f"ema_{k}": x for k, x in validator(ldm, ema, fw).items()},
              **{f"raw_{k}": x for k, x in validator(ldm, ldm.dit, fw).items()}}
@@ -493,26 +730,21 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
         val_history.append(v)
         (output_dir / "val_history.json").write_text(json.dumps(val_history, indent=2))
         wb.log({f"val/{k}": x for k, x in v.items() if k != "step"}, step=step - 1)
-        print(f"    [val @ step {step}] ema={v['ema_loss']:.4f}  raw={v['raw_loss']:.4f}  "
-              + "  ".join(f"{k[4:]}={x:.3f}" for k, x in v.items() if k.startswith("ema_loss_") and "block" not in k), flush=True)
+        _p(f"    [val @ step {step}] ema={v['ema_loss']:.4f}  raw={v['raw_loss']:.4f}  "
+           + "  ".join(f"{k[4:]}={x:.3f}" for k, x in v.items() if k.startswith("ema_loss_") and "block" not in k), flush=True)
+        win["dirty"] = True
         return v
 
     fields = ["step", "epoch", "lr", "loss", "loss_null", "loss_suffix", "loss_holes", "loss_spans", "grad_norm", "per_token_t"]
     if head is not None:
         fields.append("head_kl")
-    csv_logger = CSVLogger(output_dir / "training_log.csv", fields,
-                           resume_step=step if resume_path is not None else None)
-    wb = WandbLogger(cfg.wandb_project, entity=cfg.wandb_entity, run_dir=output_dir, run_name=output_dir.name,
-                     config={**asdict(cfg), "n_params": n_params, "steps_per_epoch": steps_per_epoch})
+    csv_logger = (CSVLogger(output_dir / "training_log.csv", fields, resume_step=step if resume_path is not None else None)
+                  if main else None)
     inflight = None
-    if cfg.inflight_every_steps > 0:
+    if cfg.inflight_every_steps > 0 and main:   # only rank 0 holds an lm_head (shared with the producer if streaming)
         from specdec_af.inflight import LDMInflight
         from specdec_af.training.checkpoint import load_vae_checkpoint
-        if producer is not None:
-            lm_head = producer.model.lm_head
-        else:
-            from specdec_af.training.overfit_sweep import load_lm_head_only
-            lm_head = load_lm_head_only(device=device)
+        lm_head = producer.model.lm_head if producer is not None else _load_lm_head(device)
         vl = load_vae_checkpoint(cfg.vae_checkpoint, device=device)
         inflight = LDMInflight(table, sampler, vae=vl["vae"], chunk_norm=vl["chunk_norm"], mode=vl["mode"],
                                lm_head=lm_head, device=device, n_positions=cfg.inflight_positions,
@@ -527,37 +759,51 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
         wb.log({f"inflight/{k}": v for k, v in m.items()}, step=step - 1)
         xs, ys = mcurve(m)
         xt, yt = mcurve(m, "true_")
-        wb.log_media(step=step - 1, lines={"inflight/mcurve": (xs, ys, "condition", "top1"),
-                                           "inflight/mcurve_true": (xt, yt, "condition", "true_top1")})
+        img = None
+        try:
+            img = save_sample_image(ldm, ema if cfg.inflight_weights == "ema" else ldm.dit, validator.batches[0],
+                                    output_dir / "samples" / f"step_{step:07d}.png",
+                                    steps=cfg.inflight_sampler_steps, seed=cfg.seed)
+        except Exception as e:   # a plotting problem must not kill the run
+            print(f"  WARN: sample image failed ({type(e).__name__}: {e})", flush=True)
+        wb.log_media(step=step - 1, images={"inflight/samples": img} if img else None,
+                     lines={"inflight/mcurve": (xs, ys, "condition", "top1"),
+                            "inflight/mcurve_true": (xt, yt, "condition", "true_top1")})
         print(f"    [inflight @ step {step}] " + "  ".join(f"{x}={y:.3f}" for x, y in zip(xs, ys))
               + f"  shuf-full={m['shuffled_minus_full/top1']:+.3f}  true@mfull={m.get('true_top1/mfull', float('nan')):.3f}"
-              + f" ppl@mfull={m.get('ppl/mfull', float('nan')):.1f} (GPT-2 {m.get('teacher/ppl', float('nan')):.1f})"
+              + f" ppl@mfull={m.get('ppl/mfull', float('nan')):.1f} (teacher {m.get('teacher/ppl', float('nan')):.1f})"
               + f"  ({m['seconds']:.0f}s)", flush=True)
+        win["dirty"] = True
 
     fl = cfg.flow
     out_of_time = False
     resumed_complete = step >= cfg.n_steps
+    wall_every = 1 if world == 1 else 10     # ranks agree on the wall-budget stop every `wall_every` steps
+    rank_key = (rank,) if rank else ()
+    # throughput window (rank 0): clean windows (no val / save / in-flight inside) give the step-rate baseline
+    t_win, i_win, n_win, rates, bad, last_alert = time.time(), step, 0, [], 0, 0.0
+    seqs_per_pos = 1.0 / max(1, int((cfg.stream or {}).get("n_pos", 1)))
 
     while step < cfg.n_steps and not out_of_time:
         train_src.set_epoch(epoch, skip_batches=batch_in_epoch)
         for raw in train_src:
             idx = step
             b = condition_batch(raw, sampler, z_source=cfg.z_source, seed=cfg.seed, epoch=epoch,
-                                batch_in_epoch=batch_in_epoch)
+                                batch_in_epoch=batch_in_epoch, rank=rank)
             z0 = ldm.latents.encode(b["z0"])  # DiT coordinates (identity unless latent_interface is fitted)
-            g = batch_generator(cfg.seed, _TAG_NOISE, idx)
+            g = batch_generator(cfg.seed, _TAG_NOISE, idx, *rank_key)
             t = logit_normal_t(z0.shape[0], z0.shape[1], generator=g, mean=fl.get("t_logit_mean", 0.0),
                                std=fl.get("t_logit_std", 1.0), p_token_t=fl.get("p_token_t", 0.0)).to(device)
             eps = torch.randn(z0.shape, generator=g).to(device)
             head_kl = None
             if cfg.objective == "regress":
                 with autocast(cfg.precision, device):
-                    v = ldm(torch.zeros_like(z0), torch.ones_like(t), b)
+                    v = model(torch.zeros_like(z0), torch.ones_like(t), b)
                 per = mse_per_sample(v.float(), z0, fw)
             else:
                 z_t = interpolate(z0, eps, t)
                 with autocast(cfg.precision, device):
-                    v = ldm(z_t, t, b)
+                    v = model(z_t, t, b)
                 per = rf_loss(v.float(), z0, eps, fw)
             loss = per.mean()
             if head is not None:
@@ -575,21 +821,48 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
             batch_in_epoch += 1
 
             if idx % cfg.log_every == 0 or step == cfg.n_steps:
-                with torch.no_grad():
-                    reg = b["regime"]
-                    rl = {name: float(per[reg == code].mean()) if (reg == code).any() else float("nan")
-                          for name, code in (("null", NULL), ("suffix", SUFFIX), ("holes", HOLES), ("spans", SPANS))}
-                row = {"step": idx, "epoch": epoch, "lr": opt.param_groups[0]["lr"], "loss": loss.item(),
-                       "loss_null": rl["null"], "loss_suffix": rl["suffix"], "loss_holes": rl["holes"],
-                       "loss_spans": rl["spans"],
-                       "grad_norm": float(gn) if gn is not None else float("nan"),
-                       "per_token_t": int(bool((t != t[:, :1]).any()))}
-                if head_kl is not None:
-                    row["head_kl"] = head_kl.item()
-                csv_logger.log(row)
-                wb.log({f"train/{k}": x for k, x in row.items() if k != "step" and x == x}, step=idx)
-                if idx % (cfg.log_every * 10) == 0:
-                    print(f"  step {idx:>6}  epoch {epoch:>4}  loss={loss.item():.4f}  lr={row['lr']:.2e}", flush=True)
+                loss_g = float(D.all_reduce_mean(loss.detach()))   # mean over ranks (a collective: same idx everywhere)
+                if not np.isfinite(loss_g):
+                    _alert(wb, "NaN loss", f"{output_dir.name}: loss={loss_g} at step {idx}")
+                    raise FloatingPointError(f"non-finite loss {loss_g} at step {idx}")
+                if main:
+                    with torch.no_grad():
+                        reg = b["regime"]
+                        rl = {name: float(per[reg == code].mean()) if (reg == code).any() else float("nan")
+                              for name, code in (("null", NULL), ("suffix", SUFFIX), ("holes", HOLES), ("spans", SPANS))}
+                        tgt = z0 if cfg.objective == "regress" else velocity_target(z0, eps)
+                        blk = (v.float() - tgt).pow(2).mean(-1).mean(0)   # [n_tokens] this rank's batch
+                    row = {"step": idx, "epoch": epoch, "lr": opt.param_groups[0]["lr"], "loss": loss_g,
+                           "loss_null": rl["null"], "loss_suffix": rl["suffix"], "loss_holes": rl["holes"],
+                           "loss_spans": rl["spans"],
+                           "grad_norm": float(gn) if gn is not None else float("nan"),
+                           "per_token_t": int(bool((t != t[:, :1]).any()))}
+                    if head_kl is not None:
+                        row["head_kl"] = head_kl.item()
+                    csv_logger.log(row)
+                    extra = {f"train/loss_block/b{j:02d}": float(x) for j, x in enumerate(blk)}
+                    now = time.time()
+                    n_win = step - i_win
+                    if n_win > 0 and idx > 0:
+                        st = (now - t_win) / n_win                      # seconds per step over the window
+                        extra.update({"train/step_time_s": st, "train/positions_per_s": gbs / st,
+                                      "train/eta_h": (cfg.n_steps - step) * st / 3600})
+                        if not win["dirty"] and len(rates) < 12:        # first clean windows → baseline
+                            rates.append(gbs / st)
+                        elif not win["dirty"]:
+                            base = float(np.median(rates))
+                            bad = bad + 1 if gbs / st < 0.5 * base else 0
+                            if bad >= 3 and now - last_alert > 1800:
+                                _alert(wb, "Step rate dropped >50%",
+                                       f"{output_dir.name}: {gbs / st:.0f} positions/s vs baseline {base:.0f} at step {step}")
+                                last_alert, bad = now, 0
+                    t_win, i_win, win["dirty"] = now, step, False
+                    extra.update({"train/ema_decay": cfg.ema_decay, "train/positions_seen": step * gbs,
+                                  "train/sequences_seen_est": step * gbs * seqs_per_pos})
+                    wb.log({**{f"train/{k}": x for k, x in row.items() if k != "step" and x == x}, **extra}, step=idx)
+                    if idx % (cfg.log_every * 10) == 0:
+                        print(f"  step {idx:>6}  epoch {epoch:>4}  loss={loss_g:.4f}  lr={row['lr']:.2e}"
+                              + (f"  {gbs / st:,.0f} pos/s" if n_win > 0 and idx > 0 else ""), flush=True)
 
             if cfg.val_every_steps > 0 and step % cfg.val_every_steps == 0:
                 _validate()
@@ -597,9 +870,19 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
                 _inflight()
             if step >= cfg.n_steps:
                 break
-            if cfg.checkpoint_every_steps > 0 and step % cfg.checkpoint_every_steps == 0:
+            if policy is not None:
+                if main:
+                    for f in policy.milestones_due(step):
+                        mp = ckpt_dir / f"milestone_{int(round(f * 100)):03d}pct.pt"
+                        if not mp.exists():
+                            _save(mp, resume=False)
+                    if policy.should_save_resume(step, time.time()):
+                        _save(ckpt_dir / f"step_{step:06d}.pt")
+                        policy.rotate()
+            elif cfg.checkpoint_every_steps > 0 and step % cfg.checkpoint_every_steps == 0:
                 _save(ckpt_dir / f"step_{step:06d}.pt")
-            if cfg.max_wall_seconds is not None and time.time() - t0 > cfg.max_wall_seconds:
+            if cfg.max_wall_seconds is not None and step % wall_every == 0 and _any_rank(
+                    time.time() - t0 > cfg.max_wall_seconds, device):
                 out_of_time = True
                 break
         else:
@@ -610,33 +893,48 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
             epoch += 1
             batch_in_epoch = 0
 
-    csv_logger.close()
+    if csv_logger is not None:
+        csv_logger.close()
     if producer is not None:
         producer.close()
     complete = step >= cfg.n_steps
+    final_path = None
     if out_of_time and not complete:
         _save(ckpt_dir / f"step_{step:06d}.pt")
-        print(f"\nWALL BUDGET HIT at step {step}/{cfg.n_steps}; resume with --resume auto", flush=True)
+        if policy is not None and main:
+            policy.rotate()
+        _p(f"\nWALL BUDGET HIT at step {step}/{cfg.n_steps}; resume with --resume auto", flush=True)
         final_val = None
     elif resumed_complete:
-        print(f"\nresumed checkpoint already at step {step} >= {cfg.n_steps}; nothing to do", flush=True)
+        _p(f"\nresumed checkpoint already at step {step} >= {cfg.n_steps}; nothing to do", flush=True)
         final_val = val_history[-1] if val_history else None
     else:
         if not (val_history and val_history[-1]["step"] == step):
             _validate()
-        final_val = val_history[-1]
-        _save(ckpt_dir / "final.pt")
+        final_val = val_history[-1] if val_history else None
+        final_path = ckpt_dir / "final.pt"
+        _save(final_path)
+    D.barrier()
 
     summary = {"complete": complete, "n_steps_completed": step, "n_steps_total": cfg.n_steps,
-               "n_params_dit": n_params, "wall_seconds": prior_wall + (time.time() - t0),
+               "n_params_dit": n_params, "n_params_encoder_trainable": n_enc, "world": world,
+               "global_batch": gbs, "wall_seconds": prior_wall + (time.time() - t0),
                "resumed_from": str(resume_path) if resume_path else None, "final_val": final_val,
                "val_history": val_history, "config": asdict(cfg), "checkpoint_dir": str(ckpt_dir),
                "training_log_csv": str(output_dir / "training_log.csv")}
-    if not resumed_complete:
-        (output_dir / "training_summary.json").write_text(json.dumps(summary, indent=2))
+    if main:
+        if not resumed_complete:
+            (output_dir / "training_summary.json").write_text(json.dumps(summary, indent=2))
+        if final_path is not None:
+            write_manifest(output_dir, kind="ldm", run=output_dir.name, step=step, final=str(final_path),
+                           sha256=sha256_file(final_path), vae_sha256=meta.get("vae_sha256"),
+                           vae_checkpoint=cfg.vae_checkpoint, latents_dir=cfg.latents_dir, world=world,
+                           global_batch=gbs, n_params_dit=n_params, n_params_encoder_trainable=n_enc,
+                           encoder_source=ldm.encoder.source, objective=cfg.objective,
+                           terminal_logit_kl=lam, wall_seconds=summary["wall_seconds"])
     wb.summary({"complete": complete, "n_steps_completed": step})
     wb.finish()
-    print(f"\nDONE  step={step}/{cfg.n_steps}  complete={complete}  wall={summary['wall_seconds']:.1f}s", flush=True)
+    _p(f"\nDONE  step={step}/{cfg.n_steps}  complete={complete}  wall={summary['wall_seconds']:.1f}s", flush=True)
     return summary
 
 
@@ -658,7 +956,7 @@ def main() -> int:
     p.add_argument("--condition-preset", choices=sorted(CONDITION_PRESETS), default="default")
     p.add_argument("--self-attn-mask", choices=["full", "diag"], default=None)
     p.add_argument("--n-steps", type=int, default=None)
-    p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--batch-size", type=int, default=None, help="PER RANK (global = × world under torchrun)")
     p.add_argument("--lr", type=float, default=None)
     p.add_argument("--ema-decay", type=float, default=None)
     p.add_argument("--val-every-steps", type=int, default=None)
@@ -679,7 +977,7 @@ def main() -> int:
     p.add_argument("--lr-schedule", choices=LR_SCHEDULES, default=None,
                    help="scale-2: constant | cosine (default: ldm.training.lr_schedule)")
     p.add_argument("--dit-size", choices=sorted(DIT_SIZES), default=None,
-                   help="scale-2: DiT preset (S = rev-8 default, B = 768-d / 12 heads); overrides ldm.dit dims")
+                   help="scale-2: DiT preset (S = rev-8 default, B = 768-d / 12 heads, L = 24 layers / 1024-d / 16 heads); overrides ldm.dit dims")
     p.add_argument("--terminal-logit-kl", type=float, default=None,
                    help="scale-2: λ of the decode-through-head KL (overrides ldm.loss_weights; 0 = off, e.g. regress)")
     p.add_argument("--cpu", action="store_true")
@@ -708,12 +1006,20 @@ def main() -> int:
     if cfg.data_source == "stream":
         from specdec_af.data.stream import stream_cfg_from
         cfg.stream = stream_cfg_from(raw)
+    from specdec_af.models.family import assert_family
+    assert_family(raw.get("model", {}).get("family"))
+    check_wandb_login(cfg.wandb_project, bool(raw.get("logging", {}).get("require_wandb", False)))
     cache_dir = Path(args.cache_dir or expand_env(raw["paths"]["cache_dir"]))
     out_dir = Path(expand_env(raw["paths"]["output_dir"])) / "ldm" / args.run_name
-    device = pick_device(force_cpu=args.cpu)
-    print(f"device={device.type}  run={args.run_name}  out={out_dir}\ncache_dir={cache_dir}\n"
-          f"latents={cfg.latents_dir}\nvae={cfg.vae_checkpoint}", flush=True)
-    summary = train_ldm(cfg, cache_dir, out_dir, device=device, resume_from=args.resume)
+    rank, world, local = D.init_distributed("nccl" if torch.cuda.is_available() and not args.cpu else "gloo")
+    try:
+        device = (torch.device("cuda", local) if world > 1 and torch.cuda.is_available() and not args.cpu
+                  else pick_device(force_cpu=args.cpu))
+        _p(f"device={device.type}  world={world}  run={args.run_name}  out={out_dir}\ncache_dir={cache_dir}\n"
+           f"latents={cfg.latents_dir}\nvae={cfg.vae_checkpoint}", flush=True)
+        summary = train_ldm(cfg, cache_dir, out_dir, device=device, resume_from=args.resume)
+    finally:
+        D.cleanup()
     return 0 if summary["complete"] or summary["n_steps_completed"] > 0 else 1
 
 
