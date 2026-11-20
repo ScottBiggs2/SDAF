@@ -25,31 +25,22 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from specdec_af.models.hooks import HOOK_NAMES_PER_BLOCK
+from specdec_af.models.family import SPEC
 
 
-# Single source of truth for slot widths.
-_SLOT_WIDTHS: dict[str, int] = {
-    "boundary_in": 768,
-    "ln_1_out": 768,
-    "c_attn_out": 2304,
-    "attn_proj_out": 768,
-    "ln_2_out": 768,
-    "c_fc_out": 3072,
-    "mlp_proj_out": 768,
-    "boundary_out": 768,
-}
-
-# Slot order: boundary_in, then HOOK_NAMES_PER_BLOCK (which defines the per-block
-# canonical ordering), then boundary_out. Tying SLOT_NAMES to HOOK_NAMES_PER_BLOCK
-# prevents drift between Phase 1 and Phase 2 if either is reordered.
-SLOT_NAMES: tuple[str, ...] = ("boundary_in", *HOOK_NAMES_PER_BLOCK, "boundary_out")
-assert len(SLOT_NAMES) == 8, f"expected 8 slots, got {len(SLOT_NAMES)}"
-
-SLOT_SCHEMA: tuple[tuple[str, int], ...] = tuple((n, _SLOT_WIDTHS[n]) for n in SLOT_NAMES)
+# Single source of truth for the layout: the active model family (see models/family.py).
+# GPT-2: 8 slots, D_CHUNK 9,984, 12 blocks. Llama-3.2-1B: 9 slots, D_CHUNK 31,744, 16 blocks.
+_SLOT_WIDTHS: dict[str, int] = dict(SPEC.slot_widths)
+SLOT_NAMES: tuple[str, ...] = SPEC.slot_names
+SLOT_SCHEMA: tuple[tuple[str, int], ...] = tuple(SPEC.slot_widths)
 
 D_CHUNK: int = sum(w for _, w in SLOT_SCHEMA)
-assert D_CHUNK == 9984, f"D_CHUNK width check failed: {D_CHUNK} != 9984"
+assert D_CHUNK == SPEC.d_chunk
+if SPEC.name == "gpt2":
+    assert len(SLOT_NAMES) == 8, f"expected 8 slots, got {len(SLOT_NAMES)}"
+    assert D_CHUNK == 9984, f"D_CHUNK width check failed: {D_CHUNK} != 9984"
+elif SPEC.name == "llama32_1b":
+    assert D_CHUNK == 31744, f"D_CHUNK width check failed: {D_CHUNK} != 31744"
 
 # Derived offsets (start, end) per slot name.
 SLOT_OFFSETS: dict[str, tuple[int, int]] = {}
@@ -60,12 +51,12 @@ for _name, _width in SLOT_SCHEMA:
 del _offset, _name, _width
 
 BOUNDARY_IN_SLOT: int = SLOT_NAMES.index("boundary_in")  # 0
-BOUNDARY_OUT_SLOT: int = SLOT_NAMES.index("boundary_out")  # 7
-N_LAYERS_DEFAULT: int = 12
-TERMINAL_BLOCK: int = N_LAYERS_DEFAULT - 1  # 11
+BOUNDARY_OUT_SLOT: int = SLOT_NAMES.index("boundary_out")  # last
+N_LAYERS_DEFAULT: int = SPEC.n_layers
+TERMINAL_BLOCK: int = N_LAYERS_DEFAULT - 1
 
 # Per-block slots (filled from per-block hooks, not boundary hooks).
-_PER_BLOCK_SLOT_NAMES: tuple[str, ...] = HOOK_NAMES_PER_BLOCK
+_PER_BLOCK_SLOT_NAMES: tuple[str, ...] = tuple(n for n in SLOT_NAMES if n not in ("boundary_in", "boundary_out"))
 
 
 def pack_chunks(hook_dict: dict[str, Tensor], n_layers: int = N_LAYERS_DEFAULT) -> Tensor:
@@ -97,7 +88,11 @@ def pack_chunks(hook_dict: dict[str, Tensor], n_layers: int = N_LAYERS_DEFAULT) 
     for l in range(n_layers):
         for name in _PER_BLOCK_SLOT_NAMES:
             s, e = SLOT_OFFSETS[name]
-            chunks[:, :, l, s:e] = hook_dict[f"{name}_l{l}"]
+            srcs = SPEC.sources(name)
+            if len(srcs) == 1:
+                chunks[:, :, l, s:e] = hook_dict[f"{srcs[0]}_l{l}"]
+            else:  # e.g. Llama qkv_out = q_out ‖ k_out ‖ v_out
+                chunks[:, :, l, s:e] = torch.cat([hook_dict[f"{h}_l{l}"] for h in srcs], dim=-1)
 
     return chunks
 

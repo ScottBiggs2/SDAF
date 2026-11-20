@@ -26,14 +26,11 @@ from torch import Tensor
 from torch.utils.hooks import RemovableHandle
 
 
-HOOK_NAMES_PER_BLOCK: tuple[str, ...] = (
-    "ln_1_out",
-    "c_attn_out",
-    "attn_proj_out",
-    "ln_2_out",
-    "c_fc_out",
-    "mlp_proj_out",
-)
+from specdec_af.models.family import SPEC
+
+# Family-resolved (models/family.py). GPT-2: 6 hooks/block. Llama-3.2-1B: 9 hooks/block (q/k/v and
+# gate/up are separate module outputs: q_out, k_out, v_out, gate_out, up_out).
+HOOK_NAMES_PER_BLOCK: tuple[str, ...] = SPEC.hook_names
 GLOBAL_HOOKS: tuple[str, ...] = ("embed_out", "ln_f_out")
 
 
@@ -63,6 +60,8 @@ def register_hooks(model, *, gather: dict | None = None) -> tuple[list[Removable
     """
     buffer: dict[str, Tensor] = {}
     handles: list[RemovableHandle] = []
+    if SPEC.name == "llama32_1b":
+        return _register_llama_hooks(model, gather, buffer, handles)
     transformer = model.transformer
 
     def _store(name: str):
@@ -84,6 +83,32 @@ def register_hooks(model, *, gather: dict | None = None) -> tuple[list[Removable
         handles.append(block.mlp.c_fc.register_forward_hook(_store(f"c_fc_out_l{l}")))
         handles.append(block.mlp.c_proj.register_forward_hook(_store(f"mlp_proj_out_l{l}")))
 
+    return handles, buffer
+
+
+def _register_llama_hooks(model, gather, buffer, handles):
+    """HF ``LlamaForCausalLM`` hooks. Every hook stores the module's *output*; q/k/v are the pre-RoPE
+    projections. ``embed_out`` = ``embed_tokens`` output (Llama has no positional embedding to add);
+    ``ln_f_out`` = final RMSNorm output (the ``lm_head`` input)."""
+    inner = model.model
+
+    def _store(name: str):
+        def hook(_module, _inputs, output):
+            pos = gather.get("positions") if gather is not None else None
+            buffer[name] = output if pos is None else _gather(output, pos)
+
+        return hook
+
+    handles.append(inner.embed_tokens.register_forward_hook(_store("embed_out")))
+    handles.append(inner.norm.register_forward_hook(_store("ln_f_out")))
+    for l, layer in enumerate(inner.layers):
+        att, mlp = layer.self_attn, layer.mlp
+        for name, mod in (
+            ("ln_1_out", layer.input_layernorm), ("q_out", att.q_proj), ("k_out", att.k_proj),
+            ("v_out", att.v_proj), ("attn_proj_out", att.o_proj), ("ln_2_out", layer.post_attention_layernorm),
+            ("gate_out", mlp.gate_proj), ("up_out", mlp.up_proj), ("mlp_proj_out", mlp.down_proj),
+        ):
+            handles.append(mod.register_forward_hook(_store(f"{name}_l{l}")))
     return handles, buffer
 
 
