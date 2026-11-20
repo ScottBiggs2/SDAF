@@ -77,13 +77,15 @@ esac
 aicr_wandb_check() {
   if [[ "${DRY_RUN:-0}" == "1" ]]; then echo "[dry] aicr_wandb_check skipped"; return 0; fi
   if [[ "${AICR_WANDB:-online}" != "online" ]]; then echo "wandb check: mode=${AICR_WANDB}, not required"; return 0; fi
-  if [[ -z "${WANDB_API_KEY:-}" ]] && ! grep -qs "api.wandb.ai" "$HOME/.netrc"; then
-    echo "FATAL: no W&B credentials (no WANDB_API_KEY, no api.wandb.ai in ~/.netrc). Run 'wandb login' once on AICR." >&2
-    echo "       To run anyway: AICR_WANDB=offline (the epilogue will 'wandb sync')." >&2
-    return 1
-  fi
-  python - <<'PY' || { echo "FATAL: W&B login verification failed (key rejected or api.wandb.ai unreachable)" >&2; return 1; }
-import sys, wandb
+  # Ask wandb itself (it knows its configured host: wandb 0.31 logs in against api.forge.coreweave.com, not
+  # api.wandb.ai, so grepping ~/.netrc for one hostname is wrong).
+  python - <<'PY' || { echo "FATAL: no usable W&B login (run 'wandb login' once on AICR, in the specdec_llama venv), or the key was rejected / the host is unreachable." >&2; echo "       To run anyway: AICR_WANDB=offline (the epilogue will 'wandb sync')." >&2; return 1; }
+import os, sys, wandb
+key = os.environ.get("WANDB_API_KEY") or wandb.api.api_key
+if not key:
+    print("wandb check: no API key found (no WANDB_API_KEY, nothing in ~/.netrc for the configured host)")
+    sys.exit(1)
+print("wandb check: base_url =", wandb.api.settings("base_url"))
 ok = wandb.login(verify=True, relogin=False)
 print("wandb check: login verified =", ok)
 sys.exit(0 if ok else 1)
