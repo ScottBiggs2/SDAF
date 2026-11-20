@@ -14,11 +14,11 @@ export PYTHONNOUSERSITE=1
 source "$ENV_PREFIX/bin/activate"
 pip install --upgrade pip wheel
 pip install "torch>=2.7" --index-url "$TORCH_INDEX"
-pip install "transformers>=4.57" "datasets>=2.18" "wandb>=0.17" pyyaml numpy tqdm matplotlib scipy scikit-learn safetensors huggingface_hub pytest pyarrow
+pip install "transformers==4.57.1" "datasets>=3.0,<4" "wandb>=0.17" pyyaml numpy tqdm matplotlib scipy scikit-learn safetensors huggingface_hub pytest pyarrow
 pip install -e "$REPO_DIR" --no-deps
 python - <<'PY'
 import torch, transformers
 print("torch", torch.__version__, "cuda", torch.version.cuda, "transformers", transformers.__version__)
-print("sm_100 in arch list:", any("sm_100" in a for a in torch.cuda.get_arch_list()))
+print("arch list (empty on a login node; verify on a GPU node):", torch.cuda.get_arch_list())
 PY
 echo "ENV READY: $ENV_PREFIX"
