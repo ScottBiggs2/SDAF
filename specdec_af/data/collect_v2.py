@@ -482,7 +482,9 @@ def main() -> int:
 
     from specdec_af.data.stream import load_frozen  # family-dispatched (GPT-2 fp32 / Llama bf16)
     model = load_frozen(cfg["model"]["name"], device, (cfg.get("stream") or {}).get("teacher_dtype"))
-    tokenizer = load_tokenizer(cfg["model"].get("tokenizer") or cfg["model"]["name"]) if not args.tokens else None
+    # the tokenizer is only needed to read text; roundtrip / scale-variation never touch the corpus
+    need_text = not args.tokens and args.stage in ("all", "calibration", "main")
+    tokenizer = load_tokenizer(cfg["model"].get("tokenizer") or cfg["model"]["name"]) if need_text else None
     corpus_name = (f"interleaved:{args.tokens}" if args.interleave else args.tokens) or f"{cfg['corpus']['name']}/{cfg['corpus']['config']}/{split}"
 
     if args.stage in ("all", "calibration"):

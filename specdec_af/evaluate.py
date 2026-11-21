@@ -57,6 +57,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from specdec_af.utils.precision import readout
 from specdec_af.analysis.consistency import (
     CROSS_IDENTITIES,
     INTRA_IDENTITIES,
@@ -347,7 +348,7 @@ def evaluate_positions(
         mu, logvar = encode_traces(vae, chunk_norm, raw, micro_batch_size=micro_batch_size)
         mus.append(mu.cpu())
         lvs.append(logvar.cpu())
-        teacher_logits = lm_head(raw[:, TERMINAL_BLOCK, s0:s1]) if lm_head is not None else None
+        teacher_logits = readout(lm_head, raw[:, TERMINAL_BLOCK, s0:s1]) if lm_head is not None else None
         if weights is not None:
             real_cons.append(trace_consistency(raw, weights, n_layers=n_layers))
         for ci, cond in enumerate(conditions):
@@ -356,7 +357,7 @@ def evaluate_positions(
             rec_raw, rec_norm = to_raw(out, chunk_norm, mode), to_norm(out, chunk_norm, mode)
             recon_acc[cond].add(rec_raw, rec_norm, raw, norm)
             if teacher_logits is not None:
-                student_logits = lm_head(rec_raw[:, TERMINAL_BLOCK, s0:s1])
+                student_logits = readout(lm_head, rec_raw[:, TERMINAL_BLOCK, s0:s1])
                 teach_acc[cond].add(_downstream_metrics(student_logits, teacher_logits))
             if weights is not None:
                 cons_parts[cond].append(trace_consistency(rec_raw, weights, n_layers=n_layers))

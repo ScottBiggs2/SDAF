@@ -69,6 +69,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from specdec_af.utils.precision import readout
 from specdec_af.ldm.data import (
     HOLES,
     NULL,
@@ -282,7 +283,7 @@ class HeadLoss:
         if self.mode == "option_4":
             rec = self.chunk_norm.invert_per_item(rec, bid)
         s, e = SLOT_OFFSETS["boundary_out"]
-        return self.lm_head(rec[:, s:e]).float()
+        return readout(self.lm_head, rec[:, s:e])
 
     def __call__(self, ldm: LatentLDM, z_t: torch.Tensor, t: torch.Tensor, v: torch.Tensor,
                  z0_raw: torch.Tensor) -> torch.Tensor:

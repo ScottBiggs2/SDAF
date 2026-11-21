@@ -62,6 +62,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from specdec_af.utils.precision import readout
 from specdec_af.analysis.substitution import (
     SubstitutionHooks,
     _blocks,
@@ -268,7 +269,7 @@ def chunked_ce(model, hidden: Tensor, ids: Tensor, *, rows: int = 1024) -> Tenso
     B, T, d = hidden.shape
     h = hidden[:, :-1].reshape(-1, d)
     y = ids[:, 1:].reshape(-1)
-    out = [F.cross_entropy(model.lm_head(h[s:s + rows]).float(), y[s:s + rows], reduction="none")
+    out = [F.cross_entropy(readout(model.lm_head, h[s:s + rows]), y[s:s + rows], reduction="none")
            for s in range(0, h.shape[0], rows)]
     return torch.cat(out).view(B, T - 1)
 

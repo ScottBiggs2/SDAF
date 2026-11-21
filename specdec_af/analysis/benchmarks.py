@@ -60,6 +60,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from specdec_af.utils.precision import readout
 from specdec_af.analysis.stats import bootstrap_ci
 from specdec_af.analysis.substitution import DiTSampler, SubstitutionHooks, _json_safe
 from specdec_af.evaluate import load_frozen_lm
@@ -200,7 +201,7 @@ def flatten(items: list[dict], tokenizer, max_len: int, bos_id: int | None = BOS
 
 def _terminal_logits(model, chunk_11: Tensor) -> Tensor:
     s, e = SLOT_OFFSETS["boundary_out"]
-    return model.lm_head(chunk_11[:, s:e]).float()
+    return readout(model.lm_head, chunk_11[:, s:e])
 
 
 @torch.no_grad()

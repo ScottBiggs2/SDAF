@@ -586,8 +586,9 @@ def _cmd_verify(args, raw_cfg, scfg, cache_dir, device) -> int:
         n = min(args.n_seq, meta["n_seq"])
         pos = np.load(d / "pos.npy").astype(np.int64).reshape(meta["n_seq"], -1)[:n]
         live = prod.traces_for(st[:n], pos).float()
-        cached = torch.from_numpy(np.asarray(np.load(d / "chunks.npy", mmap_mode="r")[:n * pos.shape[1]],
-                                             dtype=np.float32)).to(device)
+        from specdec_af.data.dataset import chunks_to_float32  # bf16-bits caches (Llama) widen here
+        cached = torch.from_numpy(chunks_to_float32(
+            np.asarray(np.load(d / "chunks.npy", mmap_mode="r")[:n * pos.shape[1]]))).to(device)
         diff = (live - cached).abs()
         r = {"tokens_equal": tok_ok, "trace_max_abs_diff": float(diff.max()),
              "trace_frac_exact": float((diff == 0).float().mean()),

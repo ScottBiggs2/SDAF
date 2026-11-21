@@ -73,6 +73,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from specdec_af.utils.precision import readout
 from specdec_af.analysis.stats import bootstrap_ci
 from specdec_af.data.dataset import PositionSet, read_split
 from specdec_af.evaluate import _downstream_metrics, load_frozen_lm
@@ -314,7 +315,7 @@ class SubstitutionHooks:
         T = int(pos.max()) + 1
         if LLAMA:  # logits only at each item's position: [B, T, 128k] would be GBs
             hs = self.model.model(input_ids=tokens[:, :T]).last_hidden_state
-            logits = self.model.lm_head(_rows(hs, self.pos))
+            logits = readout(self.model.lm_head, _rows(hs, self.pos))
             rows = logits.float()
         else:
             rows = _rows(self.model(input_ids=tokens[:, :T]).logits, self.pos).float()
@@ -341,9 +342,9 @@ def open_loop(hooks: SubstitutionHooks, clean_chunks: Tensor, dec: Tensor | None
     resid[:, 0] = dec[:, 0, s0:e0]
     for l in range(L):
         resid[:, l + 1] = resid[:, l] + dec[:, l, sa:ea] + dec[:, l, sm:em]
-    logits = hooks.model.lm_head(_final_norm(hooks.model)(resid[:, L]))
+    logits = readout(hooks.model.lm_head, _final_norm(hooks.model)(resid[:, L]))
     s7, e7 = SLOT_OFFSETS["boundary_out"]
-    terminal_logits = hooks.model.lm_head(dec[:, L - 1, s7:e7])  # terminal block = the last of the model's blocks
+    terminal_logits = readout(hooks.model.lm_head, dec[:, L - 1, s7:e7])  # terminal block = the last of the model's blocks
     return {"logits": logits.float(), "chunks": dec, "resid": resid,
             "terminal_logits": terminal_logits.float(), "recon_slot": recon_slot}
 

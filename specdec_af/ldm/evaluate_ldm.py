@@ -45,6 +45,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from specdec_af.utils.precision import readout
 from specdec_af.analysis.consistency import load_consistency_weights, summarize_consistency, trace_consistency
 from specdec_af.analysis.stats import bootstrap_ci
 from specdec_af.data.dataset import chunks_to_float32, list_shards
@@ -96,7 +97,7 @@ def _latent_metrics(z: torch.Tensor, mu: torch.Tensor) -> dict:
 def _decoded_metrics(vae, chunk_norm, mode, lm_head, z, teacher_logits) -> dict:
     s0, s1 = SLOT_OFFSETS["boundary_out"]
     rec = to_raw(decode_traces(vae, z), chunk_norm, mode)
-    m = _downstream_metrics(lm_head(rec[:, TERMINAL_BLOCK, s0:s1]), teacher_logits)
+    m = _downstream_metrics(readout(lm_head, rec[:, TERMINAL_BLOCK, s0:s1]), teacher_logits)
     return {"top1": float(m["top1"].mean()), "top5_overlap": float(m["top5_overlap"].mean()),
             "kl": float(m["kl"].mean())}
 
@@ -138,7 +139,7 @@ def overfit_eval(checkpoint: Path | str, *, device, steps: int = 50, cfg_w: floa
                               regime="suffix", m=W - 1)
         shuf = {k: torch.roll(cond[k], 1, dims=0) for k in ("ids", "visible", "T")}
         noise = torch.randn(raw["mu"].shape, generator=batch_generator(seed, _TAG_EVAL_NOISE, i)).to(device)
-        teacher_logits = lm_head(teacher_terminal(table, r).to(device))
+        teacher_logits = readout(lm_head, teacher_terminal(table, r).to(device))
         parts.setdefault("mu", []).append(raw["mu"])
         parts.setdefault("mu_src", []).append(torch.roll(raw["mu"], 1, dims=0))
         parts.setdefault("teacher", []).append(teacher_logits)
@@ -261,7 +262,7 @@ class _Decoded:
 
     def logits(self, traces: torch.Tensor) -> torch.Tensor:
         s0, s1 = SLOT_OFFSETS["boundary_out"]
-        return self.lm_head(traces[:, TERMINAL_BLOCK, s0:s1])
+        return readout(self.lm_head, traces[:, TERMINAL_BLOCK, s0:s1])
 
     def score(self, acc: _Acc, z: torch.Tensor, real: torch.Tensor, teacher: torch.Tensor,
               target: torch.Tensor | None = None) -> None:

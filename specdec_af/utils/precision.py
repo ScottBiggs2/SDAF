@@ -20,3 +20,9 @@ def autocast(precision: str, device: torch.device | str):
     if precision == "bf16":
         return torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16)
     raise ValueError(f"precision={precision!r}; expected one of {PRECISIONS}")
+
+
+def readout(lm_head: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """``lm_head(x)`` in fp32 for a frozen head of any dtype (Llama's is bf16, GPT-2's fp32): inputs
+    (fp32 reconstructions / traces) are cast to the head's dtype, the logits widened back."""
+    return lm_head(x.to(lm_head.weight.dtype)).float()
