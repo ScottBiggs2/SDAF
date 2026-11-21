@@ -103,3 +103,17 @@ If the bench says 2.0B VAE positions miss two links (44 h of training), reduce `
   (override with `AUDIT_CMD`, `PARITY_CMD`, `BENCH_CMD`).
 - Tokenization is submitted as `scripts/aicr/tokenize.sbatch` (override `TOKENIZE_SCRIPT`).
 - Extra eval measures (substitution, benchmarks, GLP measures) go in `EXTRA_VAE_TASKS` / `EXTRA_DIT_TASKS` task files, one single-GPU command per line.
+
+## Laptop CPU integration smoke
+
+`scripts/aicr/e2e_cpu_smoke.sh` runs the real CLIs end to end on a laptop CPU before cluster GPU time is spent: random Llama at the real
+widths (`scripts/aicr/e2e_make_fixture.py`, no download), a tiny BOS-prefixed uint32 corpus, then `collect_v2` (calibration / train slice /
+val / roundtrip as in `phase0_node.sbatch`), `train` (stream, plus a resume after extending `n_steps`), `export_latents`, `evaluate`
+(val + train), `train_ldm` (stream, plus resume), `evaluate_ldm suite` (val + train), `substitution`, `glp_compare`, under
+`SPECDEC_FAMILY=llama32_1b` with the production flag shapes and the real family schema (D_CHUNK 31,744, 16 blocks).
+
+    E2E_ROOT=/private/tmp/claude-501/e2e bash scripts/aicr/e2e_cpu_smoke.sh      # STAGES="vae export" for a subset
+
+Stages skip when their output exists (delete the scratch dir to redo). Needs about 4 GB RAM and roughly an hour or more on 8 CPUs. It does
+not cover bf16 numerics (the DiT stages use `--precision fp32`: bf16 autocast backward is pathologically slow on CPU), DDP, throughput,
+or `benchmarks` (needs LAMBADA / HellaSwag downloads).

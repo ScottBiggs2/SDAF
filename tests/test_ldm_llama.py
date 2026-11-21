@@ -338,7 +338,7 @@ def test_train_llama_encoder_policy_and_resume(ldm_latents, trained_run, tmp_pat
 
 def test_build_ldm_llama_sets_dims():
     cfg = LDMTrainConfig(latents_dir="x", encoder=FIX_ENC, dit=dict(depth=1, d_model=32, n_heads=4),
-                         condition={"W": 16})
+                         condition={"W": 16, "mask_id": FIX_ENC["mask_id"]})  # default mask_id is family-dependent
     ldm = build_ldm(cfg, d_latent=6, n_positions=16)
     assert ldm.dit.cfg.d_cond == FIX_ENC["d_cond"] and ldm.dit.cfg.trim_hidden_prefix and ldm.mask_id == 50257
 

@@ -446,20 +446,8 @@ def _alert(wb: WandbLogger, title: str, text: str) -> None:
 def _load_lm_head(device) -> torch.nn.Module:
     """Frozen ``lm_head`` of the active family's LM (in-flight true-text top-1 / ppl; static data only, the
     stream path reuses the producer's model)."""
-    if SPEC.name == "gpt2":
-        from specdec_af.training.overfit_sweep import load_lm_head_only
-        return load_lm_head_only(device=device)
-    from huggingface_hub import snapshot_download
-    from safetensors import safe_open
-    path = Path(snapshot_download(SPEC.hf_name, allow_patterns=["*.json", "*.safetensors"]))
-    idx = path / "model.safetensors.index.json"
-    f = path / (json.loads(idx.read_text())["weight_map"]["model.embed_tokens.weight"] if idx.exists()
-                else "model.safetensors")
-    with safe_open(str(f), framework="pt") as sf:
-        w = sf.get_tensor("model.embed_tokens.weight")      # tied with lm_head in Llama-3.2-1B
-    head = torch.nn.Linear(w.shape[1], w.shape[0], bias=False)
-    head.weight.data = w.float()
-    return head.to(device).eval().requires_grad_(False)
+    from specdec_af.training.overfit_sweep import load_lm_head_only
+    return load_lm_head_only(device=device)
 
 
 @torch.no_grad()

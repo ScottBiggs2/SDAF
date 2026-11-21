@@ -91,3 +91,14 @@ def test_ldm_bf16_trains(ldm_latents, trained_run, tmp_path):
                          dit=dict(depth=2, d_model=32, n_heads=4))
     s = train_ldm(cfg, trained_run["cache_dir"], tmp_path / "run", device=torch.device("cpu"))
     assert s["complete"] and math.isfinite(s["val_history"][-1]["ema_loss"])
+
+
+def test_readout_bf16_head_fp32_input():
+    """Llama's frozen lm_head is bf16 while reconstructions are fp32: readout casts in, returns fp32 logits."""
+    from specdec_af.utils.precision import readout
+    head = torch.nn.Linear(8, 5, bias=False).to(torch.bfloat16)
+    x = torch.randn(3, 8)
+    out = readout(head, x)
+    assert out.dtype == torch.float32 and out.shape == (3, 5)
+    torch.testing.assert_close(out, head(x.bfloat16()).float())
+    assert readout(torch.nn.Linear(8, 5, bias=False), x).dtype == torch.float32  # fp32 head unchanged

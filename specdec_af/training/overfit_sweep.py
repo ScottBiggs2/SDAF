@@ -50,6 +50,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from specdec_af.models.chunk_index import (
+    D_CHUNK,
     N_LAYERS_DEFAULT,
     SLOT_OFFSETS,
     TERMINAL_BLOCK,
@@ -71,23 +72,43 @@ from specdec_af.training.losses import (
 # ----------------------------------------------------------------------
 
 def load_lm_head_only(
-    model_name: str = "openai-community/gpt2",
+    model_name: str | None = None,
     *,
     device: torch.device | str = "cpu",
 ) -> nn.Module:
-    """Load GPT-2 and return only the ``lm_head`` (frozen, on ``device``).
+    """Frozen ``lm_head`` of the active family's LM on ``device`` (``model_name``: HF repo or local dir;
+    default = the family's ``hf_name``).
 
-    The HF lm_head weight is tied to wte, so the returned module owns the
-    embedding tensor; the transformer body is dropped after extraction.
+    GPT-2: the HF lm_head weight is tied to wte, so the returned module owns the embedding tensor; the
+    transformer body is dropped after extraction. Llama-3.2-1B: only ``embed_tokens.weight`` is read from the
+    safetensors (tied with lm_head), as an fp32 ``Linear`` without bias (no 2.5 GB model load).
     """
-    from transformers import GPT2LMHeadModel  # lazy
-    m = GPT2LMHeadModel.from_pretrained(model_name)
-    lm_head = m.lm_head
-    del m
-    lm_head = lm_head.to(device).eval()
-    for p in lm_head.parameters():
-        p.requires_grad_(False)
-    return lm_head
+    from specdec_af.models.family import SPEC
+    if SPEC.name == "gpt2":
+        from transformers import GPT2LMHeadModel  # lazy
+        m = GPT2LMHeadModel.from_pretrained(model_name or "openai-community/gpt2")
+        lm_head = m.lm_head
+        del m
+        lm_head = lm_head.to(device).eval()
+        for p in lm_head.parameters():
+            p.requires_grad_(False)
+        return lm_head
+    import json
+    from safetensors import safe_open
+    name = model_name or SPEC.hf_name
+    if Path(name).is_dir():
+        path = Path(name)
+    else:
+        from huggingface_hub import snapshot_download
+        path = Path(snapshot_download(name, allow_patterns=["*.json", "*.safetensors"]))
+    idx = path / "model.safetensors.index.json"
+    f = path / (json.loads(idx.read_text())["weight_map"]["model.embed_tokens.weight"] if idx.exists()
+                else "model.safetensors")
+    with safe_open(str(f), framework="pt") as sf:
+        w = sf.get_tensor("model.embed_tokens.weight")      # tied with lm_head in Llama-3.2-1B
+    head = nn.Linear(w.shape[1], w.shape[0], bias=False)
+    head.weight.data = w.float()
+    return head.to(device).eval().requires_grad_(False)
 
 
 # ----------------------------------------------------------------------
@@ -121,7 +142,7 @@ def load_overfit_batch_from_cache(
 def make_synthetic_batch(
     n_chunks: int,
     n_layers: int = N_LAYERS_DEFAULT,
-    d_chunk: int = 9984,
+    d_chunk: int = D_CHUNK,
     seed: int = 42,
     device: torch.device | str = "cpu",
 ) -> dict:
