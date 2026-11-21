@@ -1,0 +1,6 @@
+# Sweep arm: d1024 latent, 4096-wide, 2 residual blocks (isolates the latent width against the d512 default).
+base: llama1b.yaml
+vae:
+  d_latent: 1024
+  hidden: 4096
+  n_res_blocks: 2

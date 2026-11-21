@@ -34,7 +34,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from specdec_af.data.dataset import list_shards, read_split
+from specdec_af.data.dataset import chunks_to_float32, list_shards, read_split
 from specdec_af.evaluate import encode_traces
 from specdec_af.models.family import SPEC
 from specdec_af.training.checkpoint import load_vae_checkpoint
@@ -79,7 +79,7 @@ def export_latents(
         chunks = np.load(s / "chunks.npy", mmap_mode="r")
         for a in range(0, n, pos_batch):
             b = min(a + pos_batch, n)
-            raw = torch.from_numpy(np.asarray(chunks[a:b], dtype=np.float32)).to(device)
+            raw = torch.from_numpy(chunks_to_float32(chunks[a:b])).to(device)  # bf16-bits caches (Llama) widen here
             mu, lv = encode_traces(vae, chunk_norm, raw, micro_batch_size=micro_batch_size)
             mu_out[row + a:row + b] = mu.cpu().numpy().astype(np.float16)
             lv_out[row + a:row + b] = lv.cpu().numpy().astype(np.float16)

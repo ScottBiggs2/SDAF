@@ -102,7 +102,7 @@ def load_overfit_batch_from_cache(
     seed: int = 42,
 ) -> dict:
     """Sample ``n_chunks`` ``(position, block)`` items from the first cache-v2 shard."""
-    from specdec_af.data.dataset import list_shards  # lazy: keep CLI import light
+    from specdec_af.data.dataset import chunks_to_float32, list_shards  # lazy: keep CLI import light
     import numpy as np
 
     chunks = np.load(list_shards(cache_dir)[0] / "chunks.npy", mmap_mode="r")  # [N, J, D]
@@ -111,7 +111,7 @@ def load_overfit_batch_from_cache(
     n_chunks = min(n_chunks, N * J)
     flat_idx = torch.randperm(N * J, generator=rng)[:n_chunks].numpy()
     rows, block_ids = flat_idx // J, flat_idx % J
-    chunk_raw = torch.from_numpy(np.asarray(chunks[rows, block_ids], dtype=np.float32))
+    chunk_raw = torch.from_numpy(chunks_to_float32(chunks[rows, block_ids]))
     return {
         "chunk_raw": chunk_raw.to(device),
         "block_ids": torch.from_numpy(block_ids).to(device),

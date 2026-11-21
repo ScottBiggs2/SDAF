@@ -1,0 +1,6 @@
+# Sweep arm: d512 + 4096-wide with 3 residual blocks (one more than the llama1b.yaml default of 2).
+base: llama1b.yaml
+vae:
+  d_latent: 512
+  hidden: 4096
+  n_res_blocks: 3

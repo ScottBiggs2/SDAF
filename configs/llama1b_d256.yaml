@@ -1,0 +1,5 @@
+# Sweep arm (plan Phase 0d): S2-sized baseline on Llama traces — d_latent 256, legacy 3-layer towers (n_res_blocks 0).
+base: llama1b.yaml
+vae:
+  d_latent: 256
+  n_res_blocks: 0

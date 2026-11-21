@@ -47,7 +47,7 @@ import torch.nn.functional as F
 
 from specdec_af.analysis.consistency import load_consistency_weights, summarize_consistency, trace_consistency
 from specdec_af.analysis.stats import bootstrap_ci
-from specdec_af.data.dataset import list_shards
+from specdec_af.data.dataset import chunks_to_float32, list_shards
 from specdec_af.evaluate import _downstream_metrics, decode_traces, load_frozen_lm, to_raw
 from specdec_af.ldm.data import ConditionConfig, ConditionSampler, LatentTable, batch_generator
 from specdec_af.ldm.metrics import (
@@ -78,7 +78,7 @@ def cached_chunks(table: LatentTable, rows: np.ndarray, index=slice(None)) -> to
         if uid not in maps:
             maps[uid] = np.load(shards[uid] / "chunks.npy", mmap_mode="r")
         local = int(r) - start[shards[uid].name]
-        out.append(np.asarray(maps[uid][local][index], dtype=np.float32))
+        out.append(chunks_to_float32(maps[uid][local][index]))  # bf16-bits caches (Llama) widen here
     return torch.from_numpy(np.stack(out))
 
 
