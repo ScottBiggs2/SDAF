@@ -24,7 +24,7 @@
 #SBATCH --error=/scratch/%u/specdec_af_llama/logs/%x-%j.err
 set -euo pipefail
 
-STAGES="${STAGES:-tokenize merge cache gates}"
+STAGES="${STAGES:-tokenize merge cache gates}"   # also: wtcache (WikiText OOD only)
 PAR="${PAR:-8}"
 CONFIG="${CONFIG:-configs/llama1b.yaml}"
 SDAF_REPO="${SDAF_REPO:-$HOME/SDAF}"
@@ -73,7 +73,13 @@ stage_cache() {
   "${C[@]}" --stage main --tokens "$TOK/l1b/val.npy" --interleave --n-seq 160 --seq-offset 0 --shard-offset 20 --val-shards 10
   "${C[@]}" --stage roundtrip
   cat "$CACHE/split.json"; du -sh "$CACHE"
-  # WikiText-103 validation (OOD): a non-fatal extra; its ChunkNorm stats are copied from the main cache.
+  stage_wtcache
+}
+
+stage_wtcache() {
+  export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 CUDA_VISIBLE_DEVICES=0
+  # WikiText-103 validation (OOD): a non-fatal extra; its ChunkNorm stats are copied from the main cache (before and after, in case collect needs them).
+  mkdir -p "$CACHE_WT"; cp -n "$CACHE/chunk_norm_stats.pt" "$CACHE_WT/" 2>/dev/null || true
   if HF_DATASETS_OFFLINE=1 python -m specdec_af.data.collect_v2 --config "$CONFIG" --cache-dir "$CACHE_WT" --stage main \
         --split validation --n-seq 160 --val-shards 10; then
     cp -n "$CACHE/chunk_norm_stats.pt" "$CACHE_WT/" 2>/dev/null || true

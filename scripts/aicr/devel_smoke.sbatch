@@ -45,6 +45,7 @@ PARITY_CMD="${PARITY_CMD:-python -m specdec_af.data.stream verify --config $CONF
 BENCH_CMD="${BENCH_CMD:-python -m specdec_af.data.stream bench --config $CONFIG}"
 SMOKE_N="${SMOKE_N:-2000}"
 VAE_RUN="${VAE_RUN:-smoke_vae_${SLURM_JOB_ID:-local}}"   # override to reuse an earlier smoke VAE (GATES="export dit")
+DIT_SIZES="${DIT_SIZES:-B}"                              # e.g. "B L": the dit gate runs one smoke per size (throughput / memory bench)
 DIT_RUN="smoke_dit_${SLURM_JOB_ID:-local}"
 
 run() {  # run <label> <cmd...>
@@ -54,6 +55,11 @@ run() {  # run <label> <cmd...>
   "$@" 2>&1 | tee "$G/$label.log"
   return "${PIPESTATUS[0]}"
 }
+
+if [[ "${GPUMEM:-0}" == "1" && "${DRY_RUN:-0}" != "1" ]]; then   # peak-memory trace (nvidia-smi, 10 s) for the throughput bench
+  nvidia-smi --query-gpu=timestamp,index,memory.used,utilization.gpu --format=csv,noheader -l 10 > "$G/gpumem.csv" &
+  trap 'kill %1 2>/dev/null || true' EXIT
+fi
 
 for gate in $GATES; do
   case "$gate" in
@@ -76,10 +82,12 @@ for gate in $GATES; do
       CUDA_VISIBLE_DEVICES=0 run export python -m specdec_af.export_latents --config "$CONFIG" --run-name "$VAE_RUN" \
         --checkpoint "$(aicr_run_dir vae "$VAE_RUN")/checkpoints/final.pt" --pos-batch 256 ;;
     dit)
-      run dit torchrun --standalone --nproc_per_node=2 -m specdec_af.ldm.train_ldm --config "$CONFIG" \
-        --run-name "$DIT_RUN" --dit-size B --objective flow --terminal-logit-kl 0.0 --z-source mu --train-half all --data-source stream \
-        --latents-dir "$SDAF_OUT/latents/$VAE_RUN" --vae-checkpoint "$(aicr_run_dir vae "$VAE_RUN")/checkpoints/final.pt" --n-steps "$SMOKE_N" \
-        --val-every-steps 1000 --log-every 50 --max-wall-minutes 60 --wandb-project none ;;
+      for sz in $DIT_SIZES; do
+        run "dit_$sz" torchrun --standalone --nproc_per_node=2 -m specdec_af.ldm.train_ldm --config "$CONFIG" \
+          --run-name "${DIT_RUN}_$sz" --dit-size "$sz" --objective flow --terminal-logit-kl 0.0 --z-source mu --train-half all --data-source stream \
+          --latents-dir "$SDAF_OUT/latents/$VAE_RUN" --vae-checkpoint "$(aicr_run_dir vae "$VAE_RUN")/checkpoints/final.pt" --n-steps "$SMOKE_N" \
+          --val-every-steps 1000 --log-every 50 --max-wall-minutes 60 --wandb-project none
+      done ;;
     *) echo "FATAL: unknown gate '$gate' (audit parity bench vae resume export dit)" >&2; exit 2 ;;
   esac
 done

@@ -8,6 +8,12 @@ model:
   name: "meta-llama/Llama-3.2-1B-Instruct"
   family: llama32_1b
 
+corpus:                   # WikiText-103 OOD cache: download_assets.sh stores it as Salesforce/wikitext; offline => non-streaming from the HF cache
+  name: "Salesforce/wikitext"
+  config: "wikitext-103-raw-v1"
+  split: "train"
+  streaming: false
+
 paths:                    # AICR: /scratch is purged after 30 days; milestones/finals are mirrored by scripts/aicr/mirror_to_work.sh
   cache_dir: "${SPECDEC_ROOT:-./outputs/llama}/cache_l1b"     # val slice + chunk_norm_stats.pt (`train --chunknorm-fit`)
   output_dir: "${SPECDEC_ROOT:-./outputs/llama}/outputs"
