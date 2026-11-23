@@ -62,7 +62,7 @@ def main() -> int:
     p.add_argument("--task", type=int, default=0)
     p.add_argument("--n-tasks", type=int, default=32)
     p.add_argument("--out", default=None, help="parts root (default $TOK_ROOT/l1b_parts)")
-    p.add_argument("--tokenizer", default="meta-llama/Llama-3.2-1B")
+    p.add_argument("--tokenizer", default="meta-llama/Llama-3.2-1B-Instruct")
     p.add_argument("--quota", type=float, default=None, help="override the source's total train-token quota")
     p.add_argument("--shard-tokens", type=int, default=100_000_000)
     p.add_argument("--list", action="store_true")

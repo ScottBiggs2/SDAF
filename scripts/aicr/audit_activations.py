@@ -11,7 +11,7 @@ smoke), forward the teacher once with every trace hook recording full ``[B, T, D
 
 Run on a GPU node (``SPECDEC_FAMILY=llama32_1b``)::
 
-    python scripts/aicr/audit_activations.py --model meta-llama/Llama-3.2-1B \\
+    python scripts/aicr/audit_activations.py --model meta-llama/Llama-3.2-1B-Instruct \\
         --tokens $TOK/l1b/val.npy --n-windows 64 --out $OUT/audit.json
 
 ``audit(model_fp32, windows, bos_id)`` / ``parity(...)`` are importable (tests use a tiny random Llama).

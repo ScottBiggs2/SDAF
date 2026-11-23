@@ -15,7 +15,7 @@ source "$SDAF_VENV/bin/activate"
 python - <<'PY'
 import os
 from huggingface_hub import snapshot_download
-p = snapshot_download("meta-llama/Llama-3.2-1B", allow_patterns=["*.json", "*.safetensors", "tokenizer*", "*.model"])
+p = snapshot_download("meta-llama/Llama-3.2-1B-Instruct", allow_patterns=["*.json", "*.safetensors", "tokenizer*", "*.model"])
 print("llama snapshot:", p, sorted(os.listdir(p)))
 from datasets import load_dataset
 for args in [("Salesforce/wikitext", "wikitext-103-raw-v1"), ("EleutherAI/lambada_openai", "default"),

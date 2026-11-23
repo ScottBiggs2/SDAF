@@ -561,7 +561,11 @@ def _cmd_pretokenize(args, raw_cfg, scfg) -> int:
 
 def _cmd_verify(args, raw_cfg, scfg, cache_dir, device) -> int:
     """Tokens == cache ``seq_tokens``; live traces ≈ cached ``chunks``; optional μ ≈ exported ``mu``."""
-    seqs = TokenSequences(scfg["tokens_path"], scfg["seq_len"])
+    if args.interleave:  # the cache was collected through the source-balanced view (collect_v2 --interleave)
+        from specdec_af.data.mixture import InterleavedSequences
+        seqs = InterleavedSequences(scfg["tokens_path"], scfg["seq_len"])
+    else:
+        seqs = TokenSequences(scfg["tokens_path"], scfg["seq_len"])
     plan = SequencePlan(len(seqs), seqs_per_chunk=1, seed=0)
     prod = TraceProducer(load_frozen(scfg["model_name"], device, scfg["teacher_dtype"]), seqs, plan,
                          n_pos=scfg["n_pos"], p_min=scfg["p_min"], seed=0, micro_bs=scfg["micro_bs"],
@@ -577,7 +581,11 @@ def _cmd_verify(args, raw_cfg, scfg, cache_dir, device) -> int:
         index = json.loads((Path(args.latents) / "index.json").read_text())
     ok = True
     report = {}
-    for name in args.shards:
+    shard_names = args.shards
+    if not shard_names:  # first / middle / last of the shards that exist (names differ per cache)
+        have = sorted(q.name for q in (Path(cache_dir) / "shards").glob("shard_*") if (q / "meta.json").exists())
+        shard_names = sorted({have[0], have[len(have) // 2], have[-1]})
+    for name in shard_names:
         d = Path(cache_dir) / "shards" / name
         meta = json.loads((d / "meta.json").read_text())
         st = np.load(d / "seq_tokens.npy").astype(np.int64)
@@ -631,7 +639,9 @@ def _cmd_bench(args, raw_cfg, scfg, cache_dir, device) -> int:
     cn.load_state_dict(torch.load(Path(cache_dir) / "chunk_norm_stats.pt", map_location="cpu", weights_only=True))
     cn = cn.to(device)
     mode = "option_d" if raw_cfg["vae"].get("decoder_output_space") == "raw" else "option_4"
-    vae = build_vae(mode, cn, device=device, d_latent=int(raw_cfg["vae"].get("d_latent", 128))).train()
+    vae = build_vae(mode, cn, device=device, d_latent=int(raw_cfg["vae"].get("d_latent", 128)),
+                    hidden=int(raw_cfg["vae"].get("hidden", 4096)),
+                    n_res_blocks=int(raw_cfg["vae"].get("n_res_blocks", 0))).train()
     opt = torch.optim.Adam(vae.parameters(), lr=1e-4)
     ds.set_epoch(args.n_chunks - 1)
     t_step = []
@@ -673,7 +683,8 @@ def main() -> int:
     p.add_argument("cmd", choices=["pretokenize", "verify", "bench"])
     p.add_argument("--config", default="configs/default.yaml")
     p.add_argument("--out", default=None, help="pretokenize: output path (default stream.tokens_path)")
-    p.add_argument("--shards", nargs="+", default=["shard_0000", "shard_0100", "shard_0504"])
+    p.add_argument("--shards", nargs="+", default=None, help="default: first/middle/last existing shard")
+    p.add_argument("--interleave", action="store_true", help="verify against the InterleavedSequences view (caches built with --interleave)")
     p.add_argument("--n-seq", type=int, default=8, help="verify: sequences per shard to re-forward")
     p.add_argument("--checkpoint", default=None)
     p.add_argument("--latents", default=None)

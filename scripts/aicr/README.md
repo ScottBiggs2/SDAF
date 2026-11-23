@@ -117,3 +117,11 @@ val / roundtrip as in `phase0_node.sbatch`), `train` (stream, plus a resume afte
 Stages skip when their output exists (delete the scratch dir to redo). Needs about 4 GB RAM and roughly an hour or more on 8 CPUs. It does
 not cover bf16 numerics (the DiT stages use `--precision fp32`: bf16 autocast backward is pathologically slow on CPU), DDP, throughput,
 or `benchmarks` (needs LAMBADA / HellaSwag downloads).
+
+## Teacher precision decision (bf16), 2026-11-22
+The teacher Llama-3.2-1B forward and the stored traces are **bf16** (Llama's native dtype). Phase-0 audit (job 1877986,
+1,000 FineWeb/OWT windows, 223,771 positions): bf16-vs-fp32 top-1 agreement **0.9740** (gate was >= 0.99; max |dlogit| 2.22),
+global max |x| = 296 (`mlp_proj_out`), no fp16 overflow. Decision: accept bf16 (faster; matches the model as GLP runs it).
+Consequence for reporting: every "teacher ceiling" (VAE top-1 agreement, DiT floor, substitution recovery) is measured against
+the **bf16 teacher's** logits. The bf16 teacher agrees with an fp32 teacher on only ~97.4% of top-1 predictions, so treat that
+~2.6% as a noise floor on top-1 agreement when reading VAE/generator ceilings.

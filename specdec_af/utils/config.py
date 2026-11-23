@@ -65,7 +65,9 @@ def git_info() -> dict:
         return {"git_commit": run("rev-parse", "HEAD").strip(), "git_dirty": bool(diff.strip()),
                 "git_diff_sha": hashlib.sha256(diff.encode()).hexdigest()[:12] if diff.strip() else None}
     except Exception:
-        return {}
+        # no .git on the cluster: the sync step writes the commit into $root/COMMIT (see scripts/aicr/README.md)
+        c = os.environ.get("SDAF_GIT_SHA") or (root / "COMMIT").read_text().strip() if (root / "COMMIT").exists() else None
+        return {"git_commit": c, "git_dirty": None, "git_diff_sha": None} if c else {}
 
 
 def file_sha256(path: str | Path | None) -> str | None:

@@ -5,7 +5,7 @@
 base: default.yaml
 
 model:
-  name: "meta-llama/Llama-3.2-1B"
+  name: "meta-llama/Llama-3.2-1B-Instruct"
   family: llama32_1b
 
 paths:                    # AICR: /scratch is purged after 30 days; milestones/finals are mirrored by scripts/aicr/mirror_to_work.sh
@@ -88,7 +88,7 @@ ldm:
     holes_rate: [0.0, 0.5]
   encoder:                  # Llama conditioner (specdec_af/ldm/prefix_block.py LlamaPrefixEncoder)
     type: llama_layers
-    repo: meta-llama/Llama-3.2-1B
+    repo: meta-llama/Llama-3.2-1B-Instruct
     revision: null
     path: null              # local snapshot dir (offline nodes); null = HF hub cache
     init: pretrained        # "pretrained" | "random" (tests only)

@@ -323,7 +323,7 @@ class MDLMFull(nn.Module):
 # Llama-3.2-1B conditioner (family ``llama32_1b``)
 # ----------------------------------------------------------------------
 
-LLAMA_REPO = "meta-llama/Llama-3.2-1B"
+LLAMA_REPO = "meta-llama/Llama-3.2-1B-Instruct"
 LLAMA_MASK_ID = 128002          # <|reserved_special_token_0|>: never occurs in text; the id only marks slots
 LLAMA_BUCKET_CAPS = (16, 64, 128)
 

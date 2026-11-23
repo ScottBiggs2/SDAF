@@ -10,7 +10,7 @@
 #   4 checkpoint write/kill/resume: a child writes an atomic checkpoint every 0.5 s, is SIGKILLed mid-run, a second
 #     process loads the latest one and must see a consistent (step, cursor, sha) tuple
 #   5 /work: write a 64 MB file via the mirror recipe (rsync + sha256), read it back, compare; free space >= MIN_WORK_FREE_GB (70)
-#   6 /scratch free space and HF snapshot presence (meta-llama/Llama-3.2-1B, offline)
+#   6 /scratch free space and HF snapshot presence (meta-llama/Llama-3.2-1B-Instruct, offline)
 #SBATCH --job-name=preflight
 #SBATCH --partition=b200-devel
 #SBATCH --nodes=1
@@ -124,7 +124,7 @@ SFREE=$(df -P -BG "/scratch/$USER" | awk 'NR==2{gsub("G","",$4); print $4}')
 (( SFREE >= 500 )) && ok "scratch free ${SFREE} GB" || bad "scratch free only ${SFREE} GB"
 python - <<'PY' && ok "Llama-3.2-1B snapshot in offline HF cache" || bad "Llama-3.2-1B snapshot missing (setup_env.sh should download it)"
 from huggingface_hub import snapshot_download
-p = snapshot_download("meta-llama/Llama-3.2-1B", local_files_only=True)
+p = snapshot_download("meta-llama/Llama-3.2-1B-Instruct", local_files_only=True)
 print("snapshot", p)
 PY
 

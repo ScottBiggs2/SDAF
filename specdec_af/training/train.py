@@ -1225,7 +1225,8 @@ def main() -> int:
                       else int(raw_cfg["vae"].get("n_res_blocks", 0))),
         ckpt_policy=tr.get("checkpoint"),
         abort_on_nan=bool(args.abort_on_nan or tr.get("abort_on_nan", False)),
-        require_wandb=bool(raw_cfg.get("logging", {}).get("require_wandb", False)),
+        # an explicit `--wandb-project none` opts out (smokes / devel gates); real runs keep the hard requirement
+        require_wandb=bool(raw_cfg.get("logging", {}).get("require_wandb", False)) and _wandb_project(args.wandb_project, raw_cfg) is not None,
         precision=args.precision or tr.get("precision", "fp32"),
         inflight_every_steps=(args.inflight_every_steps if args.inflight_every_steps is not None
                               else int(tr.get("inflight_every_steps", 0))),

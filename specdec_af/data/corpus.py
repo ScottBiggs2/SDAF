@@ -27,7 +27,7 @@ def load_gpt2_tokenizer(name: str = "openai-community/gpt2") -> GPT2TokenizerFas
 
 def load_tokenizer(name: str | None = None):
     """Tokenizer of the active family. ``None`` -> the family's default HF repo. GPT-2 names keep the
-    exact :func:`load_gpt2_tokenizer` path; anything else (Llama-3: ``meta-llama/Llama-3.2-1B``, gated, needs
+    exact :func:`load_gpt2_tokenizer` path; anything else (Llama-3: ``meta-llama/Llama-3.2-1B-Instruct``, gated, needs
     ``HF_TOKEN``) goes through ``AutoTokenizer``. Use ``add_special_tokens=False`` when encoding: documents
     are delimited by :func:`doc_delimiter`, not by the tokenizer."""
     from specdec_af.models.family import SPEC

@@ -6,7 +6,7 @@
 #   GATES="audit parity" sbatch scripts/aicr/devel_smoke.sbatch     # subset (order kept)
 #
 # Exact commands (GPU 0 for single-GPU gates, both GPUs for the DDP smokes):
-#   audit   : python scripts/aicr/audit_activations.py --config $CONFIG --out $G/audit
+#   audit   : python scripts/aicr/audit_activations.py --tokens $SDAF_ROOT/tokens/l1b/train.npy --n-windows 1000 --out $G/audit
 #             massive-activation audit; fits the ChunkNorm stats on 1,000 seqs (A2)
 #   parity  : python -m specdec_af.data.stream verify --config $CONFIG          (bf16 teacher vs fp32, top-1 >= 0.99)
 #   bench   : python -m specdec_af.data.stream bench  --config $CONFIG          (producer vs n_pos, VAE step, DDP 1 vs 2 GPU)
@@ -33,18 +33,18 @@ set -euo pipefail
 
 export AICR_WANDB="${AICR_WANDB:-off}"
 CONFIG="${CONFIG:-configs/llama1b.yaml}"
-GATES="${GATES:-audit parity bench vae resume dit}"
+GATES="${GATES:-audit parity bench vae resume export dit}"
 SDAF_REPO="${SDAF_REPO:-$HOME/SDAF}"
 # shellcheck disable=SC1091
 source "$SDAF_REPO/scripts/aicr/aicr_env.sh"
 G="$SDAF_OUT/gates/${SLURM_JOB_ID:-local}"
 [[ "${DRY_RUN:-0}" == "1" ]] || mkdir -p "$G"
 
-AUDIT_CMD="${AUDIT_CMD:-python scripts/aicr/audit_activations.py --config $CONFIG --out $G/audit}"
-PARITY_CMD="${PARITY_CMD:-python -m specdec_af.data.stream verify --config $CONFIG}"
+AUDIT_CMD="${AUDIT_CMD:-python scripts/aicr/audit_activations.py --tokens $SDAF_ROOT/tokens/l1b/train.npy --n-windows 1000 --out $G/audit}"
+PARITY_CMD="${PARITY_CMD:-python -m specdec_af.data.stream verify --config $CONFIG --interleave}"
 BENCH_CMD="${BENCH_CMD:-python -m specdec_af.data.stream bench --config $CONFIG}"
 SMOKE_N="${SMOKE_N:-2000}"
-VAE_RUN="smoke_vae_${SLURM_JOB_ID:-local}"
+VAE_RUN="${VAE_RUN:-smoke_vae_${SLURM_JOB_ID:-local}}"   # override to reuse an earlier smoke VAE (GATES="export dit")
 DIT_RUN="smoke_dit_${SLURM_JOB_ID:-local}"
 
 run() {  # run <label> <cmd...>
@@ -72,12 +72,15 @@ for gate in $GATES; do
       run resume torchrun --standalone --nproc_per_node=2 -m specdec_af.training.train --config "$CONFIG" \
         --run-name "$VAE_RUN" --n-steps $((SMOKE_N + 200)) --beta-anneal-steps $((SMOKE_N * 2 / 5)) --data-source stream \
         --resume auto --log-every 50 --max-wall-minutes 60 --wandb-project none ;;
+    export) # the DiT needs a latent table (val rows, d_latent, vae sha) even when it trains from the stream
+      CUDA_VISIBLE_DEVICES=0 run export python -m specdec_af.export_latents --config "$CONFIG" --run-name "$VAE_RUN" \
+        --checkpoint "$(aicr_run_dir vae "$VAE_RUN")/checkpoints/final.pt" --pos-batch 256 ;;
     dit)
       run dit torchrun --standalone --nproc_per_node=2 -m specdec_af.ldm.train_ldm --config "$CONFIG" \
-        --run-name "$DIT_RUN" --dit-size B --objective flow --terminal-logit-kl 0.0 --z-source mu --train-half all \
-        --vae-checkpoint "$(aicr_run_dir vae "$VAE_RUN")/checkpoints/final.pt" --n-steps "$SMOKE_N" \
+        --run-name "$DIT_RUN" --dit-size B --objective flow --terminal-logit-kl 0.0 --z-source mu --train-half all --data-source stream \
+        --latents-dir "$SDAF_OUT/latents/$VAE_RUN" --vae-checkpoint "$(aicr_run_dir vae "$VAE_RUN")/checkpoints/final.pt" --n-steps "$SMOKE_N" \
         --val-every-steps 1000 --log-every 50 --max-wall-minutes 60 --wandb-project none ;;
-    *) echo "FATAL: unknown gate '$gate' (audit parity bench vae resume dit)" >&2; exit 2 ;;
+    *) echo "FATAL: unknown gate '$gate' (audit parity bench vae resume export dit)" >&2; exit 2 ;;
   esac
 done
 echo "devel_smoke: all gates ran; artifacts in $G"
