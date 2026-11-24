@@ -83,10 +83,10 @@ for gate in $GATES; do
         --checkpoint "$(aicr_run_dir vae "$VAE_RUN")/checkpoints/final.pt" --pos-batch 256 ;;
     dit)
       for sz in $DIT_SIZES; do
-        run "dit_$sz" torchrun --standalone --nproc_per_node=2 -m specdec_af.ldm.train_ldm --config "$CONFIG" \
-          --run-name "${DIT_RUN}_$sz" --dit-size "$sz" --objective flow --terminal-logit-kl 0.0 --z-source mu --train-half all --data-source stream \
+        run "dit_${sz}${DIT_TAG:-}" torchrun --standalone --nproc_per_node=2 -m specdec_af.ldm.train_ldm --config "$CONFIG" \
+          --run-name "${DIT_RUN}_${sz}${DIT_TAG:-}" --dit-size "$sz" --objective flow --terminal-logit-kl 0.0 --z-source mu --train-half all --data-source stream \
           --latents-dir "$SDAF_OUT/latents/$VAE_RUN" --vae-checkpoint "$(aicr_run_dir vae "$VAE_RUN")/checkpoints/final.pt" --n-steps "$SMOKE_N" \
-          --val-every-steps 1000 --log-every 50 --max-wall-minutes 60 --wandb-project none
+          --val-every-steps 1000 --log-every 50 --max-wall-minutes 60 --wandb-project none ${DIT_EXTRA:-}
       done ;;
     *) echo "FATAL: unknown gate '$gate' (audit parity bench vae resume export dit)" >&2; exit 2 ;;
   esac

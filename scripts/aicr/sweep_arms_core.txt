@@ -1,0 +1,6 @@
+# Devel VAE sweep arms (run SEQUENTIALLY on 2 GPUs by sweep_devel.sbatch). Format:  name | config | extra trainer args
+# Core capacity arms first (a cut-off job still yields the capacity answer), then LR / loss-weight / batch arms.
+d256           | configs/llama1b_d256.yaml     |
+d512           | configs/llama1b.yaml          |
+d512_r3        | configs/llama1b_d512_r3.yaml  |
+d1024          | configs/llama1b_d1024.yaml    |

@@ -1,0 +1,13 @@
+# Devel VAE sweep arms (run SEQUENTIALLY on 2 GPUs by sweep_devel.sbatch). Format:  name | config | extra trainer args
+# Core capacity arms first (a cut-off job still yields the capacity answer), then LR / loss-weight / batch arms.
+# Extras are appended last, so they override the launcher's --n-steps / --beta-anneal-steps (argparse: last wins).
+d256           | configs/llama1b_d256.yaml     |
+d512           | configs/llama1b.yaml          |
+d512_r3        | configs/llama1b_d512_r3.yaml  |
+d1024          | configs/llama1b_d1024.yaml    |
+d512_lr5e-4    | configs/llama1b.yaml          | --lr 5e-4
+d512_w2        | configs/llama1b.yaml          | --block-weight 0=2,15=2
+d512_flat      | configs/llama1b.yaml          | --block-weight 0=1,15=1
+# real global batch 8192 (4096 per rank on 2 GPUs) at equal samples seen (7500 steps x 4096/rank = 30000 x 1024/rank): is lr 1e-3 right at 4x batch?
+d512_gb8192_lr1e-3 | configs/llama1b.yaml     | --batch-size 4096 --n-steps 7500 --beta-anneal-steps 3000 --lr-warmup-steps 1250
+d512_gb8192_lr2e-3 | configs/llama1b.yaml     | --batch-size 4096 --n-steps 7500 --beta-anneal-steps 3000 --lr-warmup-steps 1250 --lr 2e-3
