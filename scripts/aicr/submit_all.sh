@@ -4,6 +4,7 @@
 #
 #   bash scripts/aicr/submit_all.sh                         # print the whole graph (phase 'all')
 #   DRY_RUN=0 bash scripts/aicr/submit_all.sh               # submit it
+#   PHASE=vae_only DRY_RUN=0 bash scripts/aicr/submit_all.sh   # just the VAE chain, no deps, not held
 #   PHASE=post_vae DRY_RUN=0 bash scripts/aicr/submit_all.sh   # (fired automatically by the VAE chain's ON_DONE_CMD)
 #
 # Graph (arrows = dependency):
@@ -30,15 +31,17 @@ DRY_RUN="${DRY_RUN:-1}"
 PHASE="${PHASE:-all}"
 CONFIG="${CONFIG:-configs/llama1b.yaml}"
 VAE_RUN="${VAE_RUN:-vae_v3_main}"
-VAE_STEPS="${VAE_STEPS:-3910000}"
+VAE_STEPS="${VAE_STEPS:-2343750}"        # 1.2B positions x 16 blocks / 8192 (11-24: one 24 h link)
 VAE_BETA_ANNEAL="${VAE_BETA_ANNEAL:-$((VAE_STEPS * 2 / 5))}"
-VAE_LINKS="${VAE_LINKS:-3}"
+VAE_LINKS="${VAE_LINKS:-2}"                # 2nd link = insurance only
 VAE_HOLD="${VAE_HOLD:-1}"
-DIT_STEPS="${DIT_STEPS:-980000}"
+DIT_STEPS="${DIT_STEPS:-122070}"          # 0.5B positions at global batch 4096
 DITL_RUN="${DITL_RUN:-dit_L_plain}"
 DITB_RUN="${DITB_RUN:-dit_B_plain}"
-DITL_LINKS="${DITL_LINKS:-4}"
-DITB_LINKS="${DITB_LINKS:-3}"
+DITL_LINKS="${DITL_LINKS:-2}"
+DITB_LINKS="${DITB_LINKS:-2}"
+BATCH_SIZE_DIT="${BATCH_SIZE_DIT:-512}"    # PER RANK (global 4096)
+LR_L="${LR_L:-7e-5}"; LR_B="${LR_B:-1e-4}"  # config values, unvalidated at 4x batch
 SEED="${SEED:-0}"
 SDAF_REPO="${SDAF_REPO:-$HOME/SDAF}"
 A="$SDAF_REPO/scripts/aicr"
@@ -101,6 +104,16 @@ phase_all() {
   say "# post_vae (export, VAE evals, DiT-L || DiT-B) is submitted by the VAE chain when $VAE_FINAL appears"
 }
 
+# VAE main run only, no dependencies and NOT held: takes the earliest fullnode slot (the queue estimate depends on submit time).
+phase_vae_only() {
+  say "# --- VAE main run only (no sweep/gates dependency, not held); launch values can still be changed until it starts via"
+  say "#     $SDAF_OUT/launch/$VAE_RUN.env (see chain.sh) ---"
+  ENVV+=(STAGE=vae RUN_NAME="$VAE_RUN" CONFIG="$CONFIG" N_STEPS="$VAE_STEPS" BETA_ANNEAL_STEPS="$VAE_BETA_ANNEAL"
+         CHAIN_LEFT="$VAE_LINKS" SEED="$SEED" ON_DONE_CMD="PHASE=post_vae DRY_RUN=0 $SELF")
+  [[ -n "${BATCH_SIZE:-}" ]] && ENVV+=(BATCH_SIZE="$BATCH_SIZE")
+  submit J_VAE -J vae-main "$A/chain.sh"
+}
+
 # Post phases run inside a finished chain link: drop the trainer env it exported so it cannot leak into new jobs.
 scrub() {
   unset BATCH_SIZE LR N_STEPS BETA_ANNEAL_STEPS BETA_MAX FREE_BITS MODE GRAD_CLIP_NORM LR_WARMUP_STEPS \
@@ -124,7 +137,7 @@ phase_post_vae() {
     ENVV+=(STAGE=dit DIT_SIZE="$sz" RUN_NAME="$run" CONFIG="$CONFIG" VAE_CHECKPOINT="$VAE_FINAL" N_STEPS="$DIT_STEPS"
            OBJECTIVE=flow TERMINAL_LOGIT_KL=0.0 Z_SOURCE=mu TRAIN_HALF=all SEED="$SEED" CHAIN_LEFT="$links"
            ON_DONE_CMD="PHASE=post_dit_$sz DRY_RUN=0 $SELF")
-    [[ -n "${BATCH_SIZE_DIT:-}" ]] && ENVV+=(BATCH_SIZE="$BATCH_SIZE_DIT")
+    ENVV+=(BATCH_SIZE="$BATCH_SIZE_DIT" LR="$([[ "$sz" == L ]] && echo "$LR_L" || echo "$LR_B")")
     submit "J_DIT_$sz" -J "dit-$sz" "$A/chain.sh"
   done
 }
@@ -147,6 +160,8 @@ case "$PHASE" in
   all)        say "mkdir -p /scratch/\$USER/specdec_af_llama/logs"
               [[ "$DRY_RUN" == "1" ]] || mkdir -p "/scratch/$USER/specdec_af_llama/logs"
               phase_all ;;
+  vae_only)   [[ "$DRY_RUN" == "1" ]] || mkdir -p "/scratch/$USER/specdec_af_llama/logs" "$SDAF_OUT/launch"
+              phase_vae_only ;;
   post_vae)   phase_post_vae ;;
   post_dit_L) phase_post_dit L ;;
   post_dit_B) phase_post_dit B ;;

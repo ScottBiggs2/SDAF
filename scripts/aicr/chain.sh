@@ -48,6 +48,20 @@ JOB="${SLURM_JOB_ID:-DRYJOB}"
 JNAME="${SLURM_JOB_NAME:-chain-$RUN_NAME}"
 echo "chain: stage=$STAGE run=$RUN_NAME link_job=$JOB CHAIN_LEFT=$CHAIN_LEFT"
 
+# Launch overrides: the config of a PENDING link can still be changed without losing its queue slot.
+#   link 1 : sources $SDAF_OUT/launch/$RUN_NAME.env if it exists (plain VAR=value lines: N_STEPS, BETA_ANNEAL_STEPS, LR,
+#            BATCH_SIZE, SEED, CONFIG, ...) and records the values it actually used in $RUN_DIR/launch_effective.env;
+#   links 2+: source launch_effective.env INSTEAD, so every link of one run (and its cosine/beta schedule) uses identical values.
+# configs/llama1b.yaml (read by the trainer at start) is likewise whatever is in ~/SDAF when the link starts.
+OVR="$SDAF_OUT/launch/$RUN_NAME.env"; EFF="$RUN_DIR/launch_effective.env"
+if [[ -f "$EFF" ]]; then
+  echo "chain: using recorded launch values $EFF"; set -a; source "$EFF"; set +a
+elif [[ -f "$OVR" ]]; then
+  echo "chain: applying launch overrides $OVR"; set -a; source "$OVR"; set +a
+  if [[ "${DRY_RUN:-0}" != "1" ]]; then mkdir -p "$RUN_DIR" && cp "$OVR" "$EFF"; fi
+fi
+[[ -f "$OVR" || -f "$EFF" ]] && grep -v '^#' "${EFF:-$OVR}" 2>/dev/null | grep -v '^$' | sed 's/^/chain:   /' || true
+
 # Optional ON_DONE_CMD: a shell command run ONCE (marker file) when final.pt exists, e.g. to launch the
 # downstream stage (submit_all.sh uses it so export/evals/DiTs start exactly when the VAE completes, no
 # matter how many links it took). Failure is logged, never fatal.

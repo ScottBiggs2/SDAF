@@ -61,10 +61,10 @@ training:                 # per-rank batch 1,024 items × 8 ranks = 8,192 global
   lr_schedule: cosine
   lr_min_ratio: 0.1
   beta_max: 0.003         # per-dim β as S2
-  beta_anneal_steps: 400000   # ≈ 10 % of the run
+  beta_anneal_steps: 937500   # 40 % of the run (submit_all.sh passes it explicitly)
   free_bits: 0.1
   grad_clip_norm: 1.0
-  n_steps: 3906250        # 2.0 B positions × 16 blocks / 8,192; trimmed after the Phase-0 bench (two chained 24 h jobs)
+  n_steps: 2343750        # 1.2 B positions × 16 blocks / 8,192 (11-24 budget: ~16-18 h on 8 B200 = ONE 24 h link; was 2.0 B / 3,906,250)
   seed: 42
   data_source: stream
   precision: bf16         # autocast the VAE forward; params / optimizer / loss stay fp32
@@ -128,7 +128,7 @@ ldm:
     keep_last: 3
     milestone_fracs: [0.01, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]   # model + EMA only, kept forever
   training:
-    batch_size: 128         # PER RANK (global 1,024 positions with 8 ranks)
+    batch_size: 512         # PER RANK (global 4,096 positions with 8 ranks); 128 under-used the GPU (probe 11-24: B 1.2k -> 3.2k pos/s per 2 GPUs, peak 68 GB)
     lr: 1.0e-4              # B; L: 7e-5
     weight_decay: 0.0
     lr_schedule: cosine
@@ -136,7 +136,7 @@ ldm:
     lr_warmup_steps: 2000
     grad_clip_norm: 1.0
     ema_decay: 0.9999
-    n_steps: 976563         # 1.0B positions at global batch 1,024
+    n_steps: 122070         # 0.5B positions at global batch 4,096 (B ~11 h, L ~16 h on 8 B200 = one link each)
     precision: bf16         # autocast; fp32 params / EMA / optimizer
     val_every_steps: 10000
     val_positions: 5000

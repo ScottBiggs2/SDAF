@@ -48,7 +48,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   run="sweep_${SWEEP_TAG}_${name}"; rundir="$(aicr_run_dir vae "$run")"
   echo "=== arm $name  cfg=$cfg extra=[$extra]  $(date -Is) ==="
   STAGE=vae RUN_NAME="$run" CONFIG="$cfg" NPROC=2 N_STEPS="$N_STEPS" SEED=0 MAX_WALL_MINUTES=200 SKIP_EPILOGUE=1 \
-    VAL_EVERY_STEPS=10000 EXTRA_TRAIN_ARGS="$extra" BETA_ANNEAL_STEPS=$((N_STEPS * 2 / 5)) RESUME=none \
+    VAL_EVERY_STEPS=10000 EXTRA_TRAIN_ARGS="$extra" BETA_ANNEAL_STEPS=$((N_STEPS * 2 / 5)) RESUME=auto \
     bash scripts/aicr/_train_core.sh > "$LOGDIR/$name.log" 2>&1
   if [[ -f "$rundir/checkpoints/final.pt" ]]; then
     CUDA_VISIBLE_DEVICES=0 python -m specdec_af.evaluate --checkpoint "$rundir/checkpoints/final.pt" --config "$cfg" \
