@@ -1,0 +1,6 @@
+# Eval-suite dry run on the SMOKE artifacts (small sizes; goal = find bugs before the real checkpoints exist). Run by eval_node_devel.sbatch.
+python -m specdec_af.evaluate --checkpoint $SDAF_OUT/train/smoke_vae_1895701/checkpoints/final.pt --config configs/llama1b.yaml --splits val --out $SDAF_OUT/eval/dry_vae_val
+python -m specdec_af.ldm.evaluate_ldm suite --checkpoint $SDAF_OUT/ldm/smoke_dit_1895701_B/checkpoints/final.pt --split val --out $SDAF_OUT/eval/dry_dit_B_val
+python -m specdec_af.analysis.substitution --checkpoint $SDAF_OUT/train/smoke_vae_1895701/checkpoints/final.pt --config configs/llama1b.yaml --n-positions 64 --ldm-checkpoint $SDAF_OUT/ldm/smoke_dit_1895701_B/checkpoints/final.pt --out $SDAF_OUT/eval/dry_substitution
+python -m specdec_af.analysis.glp_compare --vae-checkpoint $SDAF_OUT/train/smoke_vae_1895701/checkpoints/final.pt --ldm-checkpoint $SDAF_OUT/ldm/smoke_dit_1895701_B/checkpoints/final.pt --tokens-path $SDAF_ROOT/tokens/l1b/val.npy --n-fd 2000 --splice-seqs 64 --out $SDAF_OUT/eval/dry_glp
+python -m specdec_af.analysis.benchmarks --checkpoint $SDAF_OUT/train/smoke_vae_1895701/checkpoints/final.pt --ldm-checkpoint $SDAF_OUT/ldm/smoke_dit_1895701_B/checkpoints/final.pt --limit 64 --hellaswag-n 64 --out $SDAF_OUT/eval/dry_benchmarks
