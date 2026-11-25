@@ -8,6 +8,7 @@
 # Knobs (set before sourcing / via `sbatch --export=ALL,K=V`):
 #   SDAF_REPO          repo checkout (default $HOME/SDAF; code only, no outputs inside)
 #   SDAF_VENV          venv (default /scratch/$USER/envs/specdec_llama; built by setup_env.sh)
+#   SDAF_CONDA_PREFIX  conda env prefix instead of the venv (Explorer: /scratch/biggs.s/conda_envs/specdec_af; see scripts/explorer/)
 #   SDAF_ROOT          artifact root (default /scratch/$USER/specdec_af_llama)
 #   SDAF_WORK_MIRROR   /work mirror (default /work/neu/p2026_0038_neu/$USER/llama1b)
 #   AICR_HF_OFFLINE    1 (default): HF_HUB_OFFLINE/TRANSFORMERS_OFFLINE/HF_DATASETS_OFFLINE=1, a
@@ -110,9 +111,15 @@ aicr_banner() {
 if [[ "${DRY_RUN:-0}" == "1" ]]; then
   echo "[dry] aicr_env: venv/mkdir/cd skipped (root=$SDAF_ROOT)"
 else
-  [[ -f "$SDAF_VENV/bin/activate" ]] || { echo "FATAL: venv missing: $SDAF_VENV (run scripts/aicr/setup_env.sh)" >&2; return 1 2>/dev/null || exit 1; }
-  # shellcheck disable=SC1091
-  source "$SDAF_VENV/bin/activate"
+  if [[ -n "${SDAF_CONDA_PREFIX:-}" ]]; then
+    # Explorer: a conda env prefix (no bin/activate). Put its bin first; `source activate` can silently leave base python active in batch jobs.
+    [[ -x "$SDAF_CONDA_PREFIX/bin/python" ]] || { echo "FATAL: conda env missing: $SDAF_CONDA_PREFIX" >&2; return 1 2>/dev/null || exit 1; }
+    export PATH="$SDAF_CONDA_PREFIX/bin:$PATH"
+  else
+    [[ -f "$SDAF_VENV/bin/activate" ]] || { echo "FATAL: venv missing: $SDAF_VENV (run scripts/aicr/setup_env.sh)" >&2; return 1 2>/dev/null || exit 1; }
+    # shellcheck disable=SC1091
+    source "$SDAF_VENV/bin/activate"
+  fi
   mkdir -p "$SDAF_LOGS" "$SDAF_OUT" "$WANDB_DIR" "$HF_HOME" "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" \
            "$XDG_CACHE_HOME" "$WANDB_CACHE_DIR" "$WANDB_CONFIG_DIR"
   cd "$SDAF_REPO" || { echo "FATAL: repo not found: $SDAF_REPO" >&2; return 1 2>/dev/null || exit 1; }

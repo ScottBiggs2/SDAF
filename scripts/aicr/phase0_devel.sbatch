@@ -89,6 +89,10 @@ stage_wtcache() {
   fi
 }
 
+stage_wbcheck() {   # W&B login check (Explorer: the sweep arms need it online); never fatal
+  if aicr_wandb_check; then echo "WBCHECK OK"; else echo "WBCHECK FAILED (arms would need AICR_WANDB=offline)"; fi
+}
+
 stage_gates() {
   unset CUDA_VISIBLE_DEVICES
   export CONFIG
