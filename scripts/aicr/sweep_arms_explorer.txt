@@ -1,0 +1,9 @@
+# Explorer single-GPU sweep arms (20k steps, global batch 2048 = 1 GPU x 2048; submit_sweep.sh adds --batch-size 2048). name | config | extra
+d256           | configs/llama1b_d256.yaml     |
+d512           | configs/llama1b.yaml          |
+d512_r3        | configs/llama1b_d512_r3.yaml  |
+d1024          | configs/llama1b_d1024.yaml    |
+d512_lr5e-4    | configs/llama1b.yaml          | --lr 5e-4
+d512_lr2e-3    | configs/llama1b.yaml          | --lr 2e-3
+d512_w2        | configs/llama1b.yaml          | --block-weight 0=2,15=2
+d512_flat      | configs/llama1b.yaml          | --block-weight 0=1,15=1

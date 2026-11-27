@@ -57,6 +57,11 @@ if [[ "$STAGE" == "vae" ]]; then
 elif [[ "$STAGE" == "dit" ]]; then
   MODULE="specdec_af.ldm.train_ldm"
   : "${DIT_SIZE:?set DIT_SIZE=B|L}"
+  # The DiT needs an exported latent table (index.json + mu.npy: val rows, d_latent, VAE sha) even when it trains from the
+  # stream. configs/default.yaml's ldm.latents_dir is a stale GPT-2 path, so ALWAYS pass one: default = a per-run table
+  # exported from VAE_CHECKPOINT below (per-run dir => the L and B chains cannot race on one export).
+  if [[ -z "${LATENTS_DIR:-}" && -n "${VAE_CHECKPOINT:-}" ]]; then LATENTS_DIR="$SDAF_OUT/latents/${RUN_NAME}_src"; fi
+  export LATENTS_DIR
   add --dit-size "$DIT_SIZE"
   add --objective "${OBJECTIVE:-flow}"
   add --terminal-logit-kl "${TERMINAL_LOGIT_KL:-0.0}"
@@ -96,6 +101,13 @@ echo "=== train core: stage=$STAGE run=$RUN_NAME dir=$RUN_DIR ==="
 echo "wandb: id=$WANDB_RUN_ID group=$WANDB_RUN_GROUP resume=$WANDB_RESUME mode=$WANDB_MODE"
 printf 'CMD:'; printf ' %q' "${CMD[@]}"; echo
 if [[ "${DRY_RUN:-0}" == "1" ]]; then echo "[dry] not executing"; exit 0; fi
+
+if [[ "$STAGE" == "dit" && -n "${VAE_CHECKPOINT:-}" && ! -f "${LATENTS_DIR}/index.json" ]]; then
+  echo "=== exporting latents for the DiT: $VAE_CHECKPOINT -> $LATENTS_DIR ==="
+  [[ -f "$VAE_CHECKPOINT" ]] || { echo "FATAL: VAE_CHECKPOINT not found: $VAE_CHECKPOINT" >&2; exit 3; }
+  CUDA_VISIBLE_DEVICES=0 python -m specdec_af.export_latents --config "$CONFIG" --checkpoint "$VAE_CHECKPOINT" \
+    --run-name "${RUN_NAME}_src" --out "$LATENTS_DIR" --pos-batch 256 || { echo "FATAL: latent export failed" >&2; exit 4; }
+fi
 
 aicr_wandb_check   # hard fail (rc 1) BEFORE any GPU time is spent if W&B online cannot authenticate
 
