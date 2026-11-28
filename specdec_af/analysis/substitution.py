@@ -693,13 +693,19 @@ def write_summary(res: dict, out_dir: Path) -> Path:
 
 
 _STACKS = {"vae": ("stack_closed", "stack_open"), "dit": ("dit_stack", "dit_stack_open")}
-_STACK_LABELS = {"stack_closed": "closed: VAE at every block",
-                 "stack_open": "open: decoded trace",
-                 "dit_stack": "DiT writes, real embedding",
-                 "dit_stack_open": "open: DiT trace"}
-_STACK_NOTE = ("Bottom row, all blocks substituted (own colour scale). closed: each block runs on the already-perturbed "
-               "residual and its live chunk is round-tripped again, so errors compound. open: no GPT-2 compute; residual = "
-               "decoded embedding + Σ decoded attn/mlp writes. DiT writes, real embedding: the same sum on the real embedding.")
+# --- Grid-figure wording (titles, labels). Per-metric titles are passed from plot_all. ---
+_MODE_NAMES = {"vae": "VAE", "dit": "DiT"}
+_SQ_TITLE = "{mode}"                                        # square panel title
+_SQ_ROW = "{mode}_{b}"                                       # square panel row labels
+_SQ_XLABEL = "measured at output of block"
+_SQ_SUFFIX = " — single block b substituted"                # appended to the per-metric title
+_ST_TITLE = "{mode}"                                        # stack panel title
+_ST_XLABEL = "measured at output of block"
+_ST_SUFFIX = " — all {J} blocks substituted"                  # appended to the per-metric title
+_STACK_LABELS = {"stack_closed": "closed",
+                 "stack_open": "open",
+                 "dit_stack": "spliced",
+                 "dit_stack_open": "open"}
 
 
 def _split_grid(res: dict, key: str, mode: str) -> tuple[np.ndarray, np.ndarray, list[str]]:
@@ -718,17 +724,20 @@ def _split_grid(res: dict, key: str, mode: str) -> tuple[np.ndarray, np.ndarray,
     return sq, st, names
 
 
-def _grid_modes(res: dict) -> tuple[str, ...]:
-    return ("vae", "noise", "dit") if "dit_0" in res["conditions"] else ("vae", "noise")
+def _compact(v: float) -> str:
+    """Short cell label for large values: 1234 → 1.2k, 30883 → 31k."""
+    a = abs(v)
+    return f"{v / 1e3:.1f}k" if 1e3 <= a < 1e4 else f"{v / 1e3:.0f}k" if a >= 1e4 else f"{v:.0f}"
 
 
-def _annotate(ax, g: np.ndarray, im, fmt: str, cols=None) -> None:
+def _annotate(ax, g: np.ndarray, im, fmt, cols=None) -> None:
+    fmt = fmt if callable(fmt) else fmt.format
     for r in range(g.shape[0]):
         for c in (range(g.shape[1]) if cols is None else cols):
             v = g[r, c]
             if np.isfinite(v):
                 rgb = np.array(im.cmap(im.norm(v))[:3])
-                ax.text(c, r, fmt.format(v), ha="center", va="center", fontsize=6.5,
+                ax.text(c, r, fmt(v), ha="center", va="center", fontsize=6.5,
                         color="black" if rgb @ [0.299, 0.587, 0.114] > 0.5 else "white")
 
 
@@ -737,48 +746,60 @@ def _finite(arrs) -> np.ndarray:
     return v if v.size else np.array([0.0, 1.0])
 
 
+def _panel_center(fig, n: int) -> float:
+    """Figure-x of the centre of the first n axes (the heatmaps, excluding the colorbar)."""
+    return (fig.axes[0].get_position().x0 + fig.axes[n - 1].get_position().x1) / 2
+
+
 def _plot_split(res: dict, out_dir: Path, key: str, fname: str, title: str, *, transform, norm, cmap: str,
-                fmt: str) -> Path:
-    """Square single-block grids (shared scale across modes) above the all-block rows (their own
-    shared scale), so the compounding stack conditions don't wash out the single-block signal."""
-    modes = _grid_modes(res)
+                fmt: str) -> list[Path]:
+    """Two figures: ``fname`` = the square single-block grids (vae, and dit when present) on one shared
+    scale; ``<fname>_stack.png`` = the all-block rows on their own shared scale, so the compounding
+    stack conditions don't wash out the single-block signal."""
+    modes = tuple(m for m in ("vae", "dit") if f"{m}_0" in res["conditions"])
     J = _n_layers(res)
     data = {m: _split_grid(res, key, m) for m in modes}
     data = {m: (transform(sq), transform(st), n) for m, (sq, st, n) in data.items()}
+    paths = []
+
     n_sq = norm(_finite([d[0] for d in data.values()]))
-    st_all = [d[1] for d in data.values() if d[1].size]
-    n_st = norm(_finite(st_all)) if st_all else None
-    fig = plt.figure(figsize=(6.0 * len(modes) + 1.2, 9.6))
-    gs = fig.add_gridspec(2, len(modes) + 1, height_ratios=[J, 2.4], width_ratios=[1] * len(modes) + [0.04],
-                          hspace=0.28, wspace=0.3)
-    im_sq = im_st = None
+    fig = plt.figure(figsize=(6.0 * len(modes) + 1.2, 7.2))
+    gs = fig.add_gridspec(1, len(modes) + 1, width_ratios=[1] * len(modes) + [0.04], wspace=0.3)
     for i, m in enumerate(modes):
-        sq, st, names = data[m]
+        sq = data[m][0]
         ax = fig.add_subplot(gs[0, i])
-        im_sq = ax.imshow(sq, cmap=cmap, norm=n_sq, aspect="auto")
-        _annotate(ax, sq, im_sq, fmt, cols=[J - 1])
+        im = ax.imshow(sq, cmap=cmap, norm=n_sq, aspect="auto")
+        _annotate(ax, sq, im, fmt, cols=[J - 1])
         ax.set_xticks(range(J), [str(l) for l in range(J)], fontsize=8)
-        ax.set_yticks(range(J), [f"{m}_{b}" for b in range(J)], fontsize=8)
-        ax.set_title(f"{m}: block b substituted alone", fontsize=10)
-        ax.set_xlabel("measured at output of block")
-        ax2 = fig.add_subplot(gs[1, i])
-        if not st.size:
-            ax2.axis("off")
-            continue
-        im_st = ax2.imshow(st, cmap=cmap, norm=n_st, aspect="auto")
-        _annotate(ax2, st, im_st, fmt)
-        ax2.set_xticks(range(J), [str(l) for l in range(J)], fontsize=8)
-        ax2.set_yticks(range(len(names)), [_STACK_LABELS.get(c, c) for c in names], fontsize=8)
-        ax2.set_title(f"{m}: all {J} blocks substituted", fontsize=10)
-    fig.colorbar(im_sq, cax=fig.add_subplot(gs[0, -1]))
-    if im_st is not None:
-        fig.colorbar(im_st, cax=fig.add_subplot(gs[1, -1]))
-    fig.suptitle(title + "   (labelled column = final block)", x=0.01, ha="left", fontweight="bold")
-    fig.text(0.01, 0.005, _STACK_NOTE, fontsize=8, wrap=True)
-    p = out_dir / fname
-    fig.savefig(p, dpi=110, bbox_inches="tight")
+        ax.set_yticks(range(J), [_SQ_ROW.format(mode=m, b=b) for b in range(J)], fontsize=8)
+        ax.set_title(_SQ_TITLE.format(mode=_MODE_NAMES[m]), fontsize=10)
+        ax.set_xlabel(_SQ_XLABEL)
+    fig.colorbar(im, cax=fig.add_subplot(gs[0, -1]))
+    fig.suptitle(title + _SQ_SUFFIX, x=_panel_center(fig, len(modes)), fontweight="bold")
+    paths.append(out_dir / fname)
+    fig.savefig(paths[-1], dpi=110, bbox_inches="tight")
     plt.close(fig)
-    return p
+
+    st_modes = [m for m in modes if data[m][1].size]
+    if st_modes:
+        n_st = norm(_finite([data[m][1] for m in st_modes]))
+        fig = plt.figure(figsize=(6.0 * len(st_modes) + 1.2, 2.6))
+        gs = fig.add_gridspec(1, len(st_modes) + 1, width_ratios=[1] * len(st_modes) + [0.04], wspace=0.3)
+        for i, m in enumerate(st_modes):
+            _, st, names = data[m]
+            ax = fig.add_subplot(gs[0, i])
+            im = ax.imshow(st, cmap=cmap, norm=n_st, aspect="auto")
+            _annotate(ax, st, im, fmt)
+            ax.set_xticks(range(J), [str(l) for l in range(J)], fontsize=8)
+            ax.set_yticks(range(len(names)), [_STACK_LABELS.get(c, c) for c in names], fontsize=8)
+            ax.set_title(_ST_TITLE.format(mode=_MODE_NAMES[m]), fontsize=10)
+            ax.set_xlabel(_ST_XLABEL)
+        fig.colorbar(im, cax=fig.add_subplot(gs[0, -1]))
+        fig.suptitle(title + _ST_SUFFIX.format(J=J), x=_panel_center(fig, len(st_modes)), y=1.04, fontweight="bold")
+        paths.append(out_dir / fname.replace(".png", "_stack.png"))
+        fig.savefig(paths[-1], dpi=110, bbox_inches="tight")
+        plt.close(fig)
+    return paths
 
 
 def _log10(g: np.ndarray) -> np.ndarray:
@@ -794,22 +815,22 @@ def plot_all(res: dict, out_dir: Path) -> list[Path]:
     J = _n_layers(res)
     lin = matplotlib.colors.Normalize
     paths = [
-        _plot_split(res, out_dir, "resid_rel", "grid_resid_rel.png", "log10 residual-stream relative error vs clean",
+        *_plot_split(res, out_dir, "resid_rel", "grid_resid_rel.png", "log10 residual-stream relative error vs clean",
                     transform=_log10, norm=lambda v: lin(v.min(), v.max()), cmap="magma", fmt="{:.1f}"),
-        _plot_split(res, out_dir, "lens_kl", "grid_lens_kl.png", "log10 logit-lens KL vs clean",
+        *_plot_split(res, out_dir, "lens_kl", "grid_lens_kl.png", "log10 logit-lens KL vs clean",
                     transform=_log10, norm=lambda v: lin(v.min(), v.max()), cmap="magma", fmt="{:.1f}"),
         # Lens ΔCE on the real next token (signed): where the loss appears downstream.
-        _plot_split(res, out_dir, "lens_dce", "grid_lens_dce.png", "logit-lens ΔCE on the true token vs clean (nats)",
+        *_plot_split(res, out_dir, "lens_dce", "grid_lens_dce.png", "logit-lens ΔCE on the true token vs clean (nats)",
                     transform=lambda g: g, norm=lambda v: lin(-_sym(v), _sym(v)), cmap="RdBu_r", fmt="{:.2f}"),
     ]
     # Lens Δppl = exp(lens CE) − exp(clean lens CE). Early-block lens ppl is huge even when clean,
     # so the last column is the one to read.
     ppl_clean = np.exp(np.array(C["clean"]["lens_ce"], dtype=float))
-    paths.append(_plot_split(
+    paths.extend(_plot_split(
         res, out_dir, "lens_ce", "grid_lens_dppl.png", "logit-lens Δppl on the true token vs clean (symlog)",
         transform=lambda g: np.exp(g) - ppl_clean if g.size else g,
         norm=lambda v: matplotlib.colors.SymLogNorm(linthresh=1.0, vmin=-_sym(v), vmax=_sym(v), base=10),
-        cmap="RdBu_r", fmt="{:.0f}"))
+        cmap="RdBu_r", fmt=_compact))
 
     # Reconstruction error of the substituted chunk itself, by block × component.
     rs_modes = [m for m in ("vae", "dit") if f"{m}_0" in C and "recon_slot" in C[f"{m}_0"]]
@@ -833,7 +854,7 @@ def plot_all(res: dict, out_dir: Path) -> list[Path]:
             ax.set_title(ttl, fontsize=10)
             fig.colorbar(im, ax=ax, shrink=0.8)
         fig.suptitle("Reconstruction loss by block and component (σ-weighted MSE, the VAE training loss; "
-                     "blank = slot not in that block)", x=0.01, ha="left", fontweight="bold")
+                     "blank = slot not in that block)", fontweight="bold")
         fig.tight_layout()
         p = out_dir / "recon_slot.png"
         fig.savefig(p, dpi=110)
@@ -859,7 +880,7 @@ def plot_all(res: dict, out_dir: Path) -> list[Path]:
             ax.set_yscale(scale[0], linthresh=scale[1])
         ax.legend(fontsize=7)
     fig.suptitle("Final-output cost of substituting one block (meanabl = per-block mean, the lower anchor; "
-                 "noise = real writes + noise of the VAE error's norm)", x=0.01, ha="left", fontweight="bold")
+                 "noise = real writes + noise of the VAE error's norm)", fontweight="bold")
     fig.tight_layout()
     p = out_dir / "per_block_final.png"
     fig.savefig(p, dpi=110)
@@ -881,12 +902,13 @@ def plot_all(res: dict, out_dir: Path) -> list[Path]:
             ax.set_title(_STACK_LABELS[c], fontsize=10)
             fig.colorbar(im, ax=ax, shrink=0.8)
         fig.suptitle("Drift of the LM's own activations with every block substituted: ‖live − clean‖ / ‖clean‖ "
-                     "per component (block 0 sees the clean embedding)", x=0.01, ha="left", fontweight="bold")
+                     "per component (block 0 sees the clean embedding)", fontweight="bold")
         fig.tight_layout()
         p = out_dir / "stack_drift_slots.png"
         fig.savefig(p, dpi=110)
         plt.close(fig)
         paths.append(p)
+    paths.extend(_plot_final(res, out_dir))
     return paths
 
 
@@ -899,6 +921,87 @@ def log_substitution_wandb(res: dict, out_dir: Path, project: str | None) -> str
     return log_eval_wandb(project, f"substitution/{Path(out_dir).name}", scalars, out_dir=out_dir, job_type="substitution",
                           config={"checkpoint": res["checkpoint"], "family": res.get("family"), "split": res["split"],
                                   "n_positions": res["n_positions"], "seed": res["seed"]})
+
+
+_MODE_COLORS = {"vae": "#1f4e9c", "dit": "#d9822b"}
+# (metric key, row label, value format)
+_FINAL_ROWS = (("dce", "ΔCE vs clean (nats)", "{:.2f}"),
+               ("dppl", "Δppl vs clean", "{:.1f}"),
+               ("true_top1", "next-token top-1 accuracy", "{:.3f}"))
+
+
+def _final_ci(C: dict, c: str, key: str) -> tuple[float, float] | None:
+    """95% CI of a final-output metric. Δppl = ppl_clean · (exp(ΔCE) − 1) exactly (ppl = exp(mean CE)
+    on the same positions), so its CI is the paired ΔCE CI mapped through that, not the unpaired ppl CI."""
+    ci = C[c].get("ci") or {}
+    if key == "dppl":
+        return tuple(C["clean"]["ppl"] * (math.exp(x) - 1) for x in ci["dce"]) if "dce" in ci else None
+    return tuple(ci[key]) if key in ci else None
+
+
+def _plot_final(res: dict, out_dir: Path) -> list[Path]:
+    """Model-output metrics only: single-block substitutions (left) beside the all-block conditions
+    (right, own y-scale), for ΔCE, Δppl and true-token top-1, with 95% bootstrap CIs."""
+    C = res["conditions"]
+    J = _n_layers(res)
+    modes = [m for m in ("vae", "dit") if f"{m}_0" in C]
+    if not modes:
+        return []
+    stacks = [(m, c) for m in modes for c in _STACKS[m] if c in C]  # blocks not run are left blank
+    fig, axes = plt.subplots(len(_FINAL_ROWS), 2, figsize=(12, 8.4), squeeze=False,
+                             gridspec_kw={"width_ratios": [J, max(len(stacks), 1) + 1], "wspace": 0.12, "hspace": 0.35})
+    w = 0.8 / len(modes)
+
+    def bars(ax, xs, conds, key, colors):
+        vals = np.array([C[c][key] if c in C else np.nan for c in conds], dtype=float)
+        cis = [(_final_ci(C, c, key) if c in C else None) or (v, v) for c, v in zip(conds, vals)]
+        lo, hi = vals - np.array([a for a, _ in cis]), np.array([b for _, b in cis]) - vals
+        ax.bar(xs, vals, width=w * 0.92, color=colors, yerr=[lo, hi], capsize=2, error_kw={"lw": 0.8})
+        return vals, vals + hi
+
+    for r, (key, label, fmt) in enumerate(_FINAL_ROWS):
+        a1, a2 = axes[r]
+        for i, m in enumerate(modes):
+            xs = np.arange(J) + (i - (len(modes) - 1) / 2) * w
+            bars(a1, xs, [f"{m}_{b}" for b in range(J)], key, _MODE_COLORS[m])
+        if stacks:
+            vals, tops = bars(a2, np.arange(len(stacks)), [c for _, c in stacks], key,
+                              [_MODE_COLORS[m] for m, _ in stacks])
+            for x, (v, t) in enumerate(zip(vals, tops)):
+                a2.annotate(_compact(v) if abs(v) >= 1000 else fmt.format(v), (x, t), xytext=(0, 2),
+                            textcoords="offset points", ha="center", va="bottom", fontsize=8)
+            if key != "true_top1" and np.nanmax(tops) > 0:
+                a2.set_ylim(top=np.nanmax(tops) * 1.15)
+            a2.set_xticks(range(len(stacks)), [_STACK_LABELS[c] for _, c in stacks])
+            a2.set_xlim(-0.6, len(stacks) - 0.4)
+        a1.set_xticks(range(J))
+        a1.set_xlim(-0.6, J - 0.4)
+        a1.set_ylabel(label)
+        if key == "true_top1":
+            clean = C["clean"]["true_top1"]
+            top = max(clean, *(C[c]["true_top1"] for c in C)) * 1.15
+            for a in (a1, a2):
+                a.axhline(clean, color="0.35", lw=1, ls="--")
+                a.set_ylim(0, top)
+            a1.text(J - 0.5, clean, f"clean LM {clean:.3f}", ha="right", va="bottom", fontsize=8, color="0.35")
+        for a in (a1, a2):
+            a.axhline(0, color="0.6", lw=0.6)
+            a.grid(axis="y", alpha=0.25)
+            a.spines[["top", "right"]].set_visible(False)
+    axes[-1][0].set_xlabel("substituted block b")
+    axes[0][0].set_title("single block b substituted", fontsize=10)
+    axes[0][1].set_title(f"all {J} blocks substituted", fontsize=10)
+    if len(modes) > 1:
+        from matplotlib.patches import Patch
+        axes[0][0].legend(handles=[Patch(color=_MODE_COLORS[m], label=_MODE_NAMES[m]) for m in modes],
+                          frameon=False, loc="upper center")
+    names = " / ".join(_MODE_NAMES[m] for m in modes)
+    fig.suptitle(f"{names}: change in the LM's output vs the clean forward pass (95% bootstrap CI)",
+                 x=(axes[0][0].get_position().x0 + axes[0][1].get_position().x1) / 2, fontweight="bold")
+    p = out_dir / "final_output.png"
+    fig.savefig(p, dpi=110, bbox_inches="tight")
+    plt.close(fig)
+    return [p]
 
 
 def main() -> int:

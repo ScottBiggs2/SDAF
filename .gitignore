@@ -31,3 +31,5 @@ logs/
 # Misc 
 .claude/
 # *.md
+# Local figure copies (regenerate with --replot / scripts/figures)
+/figures/

@@ -33,7 +33,7 @@ ax[1].set(title="recon cosine by block", xlabel="block")
 ax[2].set(title="KL(q‖p) by block (nats, 256 dims)", xlabel="block")
 for a in ax: a.set_xticks(range(J))
 ax[0].legend(frameon=False, ncol=2, fontsize=8)
-fig.suptitle("VAE survey: S2-vae256 (μ decode, 10k positions; OOD = WikiText)", x=0.01, ha="left", fontweight="bold")
+fig.suptitle("VAE survey: S2-vae256 (μ decode, 10k positions; OOD = WikiText)", fontweight="bold")
 fig.tight_layout(); fig.savefig(OUT / "vae_by_block.png"); plt.close(fig)
 
 # by layer type: mean over blocks (ignoring null slots), and block × slot heatmaps
@@ -80,6 +80,6 @@ for k, (key, ttl) in enumerate([("true_top1", "next-token accuracy vs real text"
     a.set_title(ttl, pad=4)
     if key == "ppl": a.set_yscale("log"); a.set_ylim(20, 1500)
     else: a.set_ylim(0, 0.47)
-fig.suptitle("Full-trace readout, val 5k positions, 95% bootstrap CI (hatched = VAE floor)", x=0.01, ha="left", fontweight="bold")
+fig.suptitle("Full-trace readout, val 5k positions, 95% bootstrap CI (hatched = VAE floor)", fontweight="bold")
 fig.tight_layout(); fig.savefig(OUT / "readout.png"); plt.close(fig)
 print("ok")
