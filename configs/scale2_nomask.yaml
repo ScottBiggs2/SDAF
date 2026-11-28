@@ -1,0 +1,9 @@
+# Scale-2 dead-dim-mask ablation (11-28): identical to scale2.yaml except the latent interface keeps
+# every dim (per-dim standardization stays). keep = all True → no loss mask, no pinning on decode.
+# Kept for provenance of S2-ldm256-B-flow-nomask5k; redundant since scale2.yaml itself went to
+# drop_dead: false on 11-28.
+base: scale2.yaml
+
+ldm:
+  latent_interface:
+    drop_dead: false
