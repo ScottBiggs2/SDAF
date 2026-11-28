@@ -24,15 +24,15 @@ Scale-2 loss weights (``vae.loss_weights``, all loss-only — the architecture i
     scales the per-element recon loss; ``normalize`` rescales it to mean 1 over active elements so the
     recon term keeps its magnitude and β keeps its meaning. An all-ones config resolves to ``None``
     (today's loss, bit for bit).
-  - ``terminal_logit_kl`` λ: KL(teacher ‖ student) of ``lm_head`` on the terminal slot
-    (:func:`terminal_logit_kl`) — the next-token readout's own likelihood, next to its MSE.
+
+The terminal-readout KL (``terminal_logit_kl``) was removed on 2026-11-28 (``dead_dim_ablation_1128.md``);
+:func:`resolve_loss_weights` refuses it when > 0 and drops a 0 left in older configs / checkpoints.
 """
 from __future__ import annotations
 
 from typing import Literal
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor
 
 from specdec_af.models.chunk_index import (
@@ -114,7 +114,8 @@ def chunk_recon_loss(
     raise ValueError(f"unknown mode {mode!r}")
 
 
-LOSS_WEIGHT_KEYS = ("block", "slot", "normalize", "terminal_logit_kl")
+LOSS_WEIGHT_KEYS = ("block", "slot", "normalize")
+REMOVED_LOSS_KEYS = ("terminal_logit_kl",)  # 2026-11-28; accepted only at 0
 
 
 def _multipliers(spec, names: list[str], what: str) -> list[float]:
@@ -145,14 +146,16 @@ def resolve_loss_weights(cfg: dict | None, n_layers: int = N_LAYERS_DEFAULT) -> 
     recon loss's magnitude and β's meaning. All-ones (or ``None``) → ``None``: the unweighted loss.
     """
     cfg = dict(cfg or {})
+    for k in REMOVED_LOSS_KEYS:
+        if float(cfg.pop(k, 0.0) or 0.0) > 0:
+            raise ValueError(f"loss_weights.{k} was removed 2026-11-28 (dead_dim_ablation_1128.md)")
     unknown = set(cfg) - set(LOSS_WEIGHT_KEYS)
     if unknown:
         raise ValueError(f"unknown loss_weights keys {sorted(unknown)}; valid: {LOSS_WEIGHT_KEYS}")
     blk = _multipliers(cfg.get("block"), [str(j) for j in range(n_layers)], "block")
     slt = _multipliers(cfg.get("slot"), list(SLOT_NAMES), "slot")  # names come from the active family
     normalize = bool(cfg.get("normalize", True))
-    summary = {"block": blk, "slot": dict(zip(SLOT_NAMES, slt)), "normalize": normalize, "norm_factor": 1.0,
-               "terminal_logit_kl": float(cfg.get("terminal_logit_kl", 0.0) or 0.0)}
+    summary = {"block": blk, "slot": dict(zip(SLOT_NAMES, slt)), "normalize": normalize, "norm_factor": 1.0}
     if all(x == 1.0 for x in blk + slt):
         return None, summary
     mask = build_mask(n_layers).float()
@@ -168,47 +171,6 @@ def resolve_loss_weights(cfg: dict | None, n_layers: int = N_LAYERS_DEFAULT) -> 
         grid = grid / f
         summary["norm_factor"] = f
     return grid, summary
-
-
-def _logit_kl_chunk(rec: Tensor, tgt: Tensor, lm_head) -> Tensor:
-    """Per-item ``[n]`` KL(softmax(lm_head(tgt)) ‖ softmax(lm_head(rec)))."""
-    dt = lm_head.weight.dtype  # the frozen teacher head may be bf16 (Llama); inputs are fp32
-    lq = F.log_softmax(lm_head(rec.to(dt)).float(), -1)
-    with torch.no_grad():
-        lp = F.log_softmax(lm_head(tgt.to(dt)).float(), -1)
-    return (lp.exp() * (lp - lq)).sum(-1)
-
-
-def terminal_logit_kl(recon: Tensor, chunk_raw: Tensor, block_ids: Tensor, chunk_norm: ChunkNorm,
-                      lm_head, *, mode: Mode, vocab_chunk_items: int = 32) -> Tensor:
-    """KL(teacher ‖ student) of the next-token readout on terminal items (block ``TERMINAL_BLOCK``,
-    ``boundary_out``): teacher = ``lm_head`` of the real terminal slot, student = of the reconstruction.
-    Mean over terminal items; 0 when the batch has none. ``lm_head`` is frozen (gradients reach only
-    ``recon``).
-
-    Memory: the ``[items, vocab]`` logits (128,256 wide for Llama) are never held for more than
-    ``vocab_chunk_items`` items; with autograd on, each chunk is re-computed in the backward
-    (``torch.utils.checkpoint``) instead of keeping its log-softmax alive."""
-    term = block_ids == TERMINAL_BLOCK
-    if not term.any():
-        return recon.sum() * 0.0
-    s, e = SLOT_OFFSETS["boundary_out"]
-    rec = recon[term]
-    if mode == "option_4":
-        rec = chunk_norm.invert_per_item(rec, block_ids[term])
-    rec, tgt = rec[:, s:e], chunk_raw[term, s:e]
-    n = rec.shape[0]
-    if n <= vocab_chunk_items:
-        return _logit_kl_chunk(rec, tgt, lm_head).mean()
-    total = rec.new_zeros(())
-    for a in range(0, n, vocab_chunk_items):
-        r, t = rec[a:a + vocab_chunk_items], tgt[a:a + vocab_chunk_items]
-        if torch.is_grad_enabled() and r.requires_grad:
-            from torch.utils.checkpoint import checkpoint
-            total = total + checkpoint(_logit_kl_chunk, r, t, lm_head, use_reentrant=False).sum()
-        else:
-            total = total + _logit_kl_chunk(r, t, lm_head).sum()
-    return total / n
 
 
 def unnormalized_terminal_mse(

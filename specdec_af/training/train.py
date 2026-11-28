@@ -85,7 +85,7 @@ from torch import Tensor
 from torch.utils.data import DataLoader
 
 from specdec_af.data.dataset import make_trace_split
-from specdec_af.models.chunk_index import D_CHUNK, N_LAYERS_DEFAULT, TERMINAL_BLOCK
+from specdec_af.models.chunk_index import D_CHUNK, N_LAYERS_DEFAULT
 from specdec_af.models.chunk_norm import ChunkNorm
 from specdec_af.models.family import SPEC, assert_family
 from specdec_af.models.vae import TraceVAE
@@ -103,7 +103,6 @@ from specdec_af.training.losses import (
     chunk_recon_loss,
     kl_divergence,
     resolve_loss_weights,
-    terminal_logit_kl,
     per_block_diagnostics,
     per_slot_recon,
     unnormalized_terminal_mse,
@@ -372,16 +371,14 @@ def run_validation(
     device: torch.device,
     max_batches: int | None = None,
     weights: Tensor | None = None,
-    lm_head=None,
 ) -> dict:
     """Mean recon + KL + unnormalized terminal MSE across val_loader (z = mu). ``val_recon`` is always
     the unweighted loss (comparable across loss-weight configs); with ``weights`` also
-    ``val_recon_weighted``, with ``lm_head`` also ``val_logit_kl`` (terminal readout KL)."""
+    ``val_recon_weighted``."""
     was_training = vae.training
     vae.eval()
 
-    sums = {"recon": 0.0, "kl": 0.0, "terminal_mse": 0.0, "n_batches": 0, "recon_weighted": 0.0,
-            "logit_kl": 0.0, "n_logit": 0}
+    sums = {"recon": 0.0, "kl": 0.0, "terminal_mse": 0.0, "n_batches": 0, "recon_weighted": 0.0}
     for b_idx, batch in enumerate(val_loader):
         if max_batches is not None and b_idx >= max_batches:
             break
@@ -395,9 +392,6 @@ def run_validation(
         if weights is not None:
             sums["recon_weighted"] += chunk_recon_loss(recon, chunk_raw, block_ids, chunk_norm, mode=mode,
                                                        weights=weights).item()
-        if lm_head is not None and (block_ids == TERMINAL_BLOCK).any():
-            sums["logit_kl"] += terminal_logit_kl(recon, chunk_raw, block_ids, chunk_norm, lm_head, mode=mode).item()
-            sums["n_logit"] += 1
         sums["kl"] += kl_divergence(mu, logvar).item()
         tmse = unnormalized_terminal_mse(recon, chunk_raw, block_ids, chunk_norm, mode=mode).item()
         if tmse == tmse:  # not NaN
@@ -416,8 +410,6 @@ def run_validation(
     }
     if weights is not None:
         out["val_recon_weighted"] = sums["recon_weighted"] / n
-    if lm_head is not None:
-        out["val_logit_kl"] = sums["logit_kl"] / max(1, sums["n_logit"])
     return out
 
 
@@ -457,7 +449,7 @@ class TrainConfig:
     inflight_every_steps: int = 0          # scale-1: VAEInflight cadence (0 = off) → inflight/* + inflight.jsonl
     inflight_positions: int = 2000         # fixed val positions for the in-flight teacher metrics
     ood_cache_dir: str | None = None       # optional OOD cache (e.g. rev-7 WikiText cache_v2) for inflight/ood/*
-    loss_weights: dict | None = None       # scale-2: vae.loss_weights {block, slot, normalize, terminal_logit_kl}
+    loss_weights: dict | None = None       # scale-2: vae.loss_weights {block, slot, normalize}
     lr_schedule: str = "constant"          # scale-2: "constant" | "cosine" (decay to lr_min_ratio·lr at the last step)
     lr_min_ratio: float = 0.1
     hidden: int = 4096                     # VAE v3: residual-tower width (used when n_res_blocks > 0)
@@ -485,15 +477,13 @@ def _parse_kv(text: str) -> dict[str, float]:
 
 
 def loss_weights_from(base: dict | None, *, block: str | None = None, slot: str | None = None,
-                      terminal_logit_kl: float | None = None, normalize: bool | None = None) -> dict | None:
+                      normalize: bool | None = None) -> dict | None:
     """``vae.loss_weights`` from the config with CLI overrides (each replaces its key). ``None`` if empty."""
     lw = dict(base or {})
     if block is not None:
         lw["block"] = _parse_kv(block)
     if slot is not None:
         lw["slot"] = _parse_kv(slot)
-    if terminal_logit_kl is not None:
-        lw["terminal_logit_kl"] = terminal_logit_kl
     if normalize is not None:
         lw["normalize"] = normalize
     return lw or None
@@ -716,9 +706,8 @@ def train(
     loss_w, loss_w_summary = resolve_loss_weights(cfg.loss_weights, N_LAYERS_DEFAULT)
     if loss_w is not None:
         loss_w = loss_w.to(device)
-    lam = loss_w_summary["terminal_logit_kl"]
     say(f"loss weights: block={loss_w_summary['block']}  slot={loss_w_summary['slot']}  "
-        f"norm_factor={loss_w_summary['norm_factor']:.4g}  terminal_logit_kl={lam}", flush=True)
+        f"norm_factor={loss_w_summary['norm_factor']:.4g}", flush=True)
 
     # Step budget + β ramp length (rev-7: in optimizer steps).
     total_steps_uncapped = steps_per_epoch * cfg.n_epochs
@@ -877,7 +866,7 @@ def train(
                              "global_batch": global_batch, "family": SPEC.name, "vae_arch": vae.arch})
 
     lm_head = None
-    if (cfg.inflight_every_steps > 0 and is_main) or lam > 0:
+    if cfg.inflight_every_steps > 0 and is_main:
         if streaming:
             lm_head = producer.model.lm_head
         else:
@@ -923,7 +912,7 @@ def train(
             block_ids_full = batch["block_id"].to(device, non_blocking=cfg.pin_memory)
             beta = beta_schedule(idx, cfg.beta_max, anneal_steps)
             opt.zero_grad(set_to_none=True)
-            acc_recon = acc_kl = acc_loss = acc_lkl = None
+            acc_recon = acc_kl = acc_loss = None
             for mb in range(plan.n_micro):
                 if plan.n_micro > 1:
                     sl = slice(mb * plan.micro, (mb + 1) * plan.micro)
@@ -945,20 +934,13 @@ def train(
                                                   weights=loss_w)
                     kl = kl_divergence(out["mu"], out["logvar"], free_bits=cfg.free_bits)
                     loss = recon_loss + beta * kl
-                    logit_kl = None
-                    if lam > 0:
-                        logit_kl = terminal_logit_kl(out["recon"], chunk_raw, block_ids, chunk_norm, lm_head, mode=cfg.mode)
-                        loss = loss + lam * logit_kl
                     (loss / plan.n_micro if plan.n_micro > 1 else loss).backward()  # DDP: gradients are all-reduced here
                 if plan.n_micro > 1:   # running means for logging
                     acc_recon = recon_loss.detach() if acc_recon is None else acc_recon + recon_loss.detach()
                     acc_kl = kl.detach() if acc_kl is None else acc_kl + kl.detach()
                     acc_loss = loss.detach() if acc_loss is None else acc_loss + loss.detach()
-                    if logit_kl is not None:
-                        acc_lkl = logit_kl.detach() if acc_lkl is None else acc_lkl + logit_kl.detach()
             if plan.n_micro > 1:
                 recon_loss, kl, loss = acc_recon / plan.n_micro, acc_kl / plan.n_micro, acc_loss / plan.n_micro
-                logit_kl = acc_lkl / plan.n_micro if acc_lkl is not None else None
             grad_norm = None
             if cfg.grad_clip_norm is not None and cfg.grad_clip_norm > 0:
                 grad_norm = torch.nn.utils.clip_grad_norm_(trainable, max_norm=cfg.grad_clip_norm)
@@ -983,7 +965,7 @@ def train(
                         out["recon"], chunk_raw, block_ids, chunk_norm,
                         out["mu"], out["logvar"], mode=cfg.mode,
                     )
-                    red = [recon_loss.detach(), kl.detach(), loss.detach()] + ([logit_kl.detach()] if logit_kl is not None else [])
+                    red = [recon_loss.detach(), kl.detach(), loss.detach()]
                     red = dist_utils.all_reduce_mean(torch.stack(red).float()).tolist()  # mean over ranks
                 recon_m, kl_m, loss_m = red[0], red[1], red[2]
                 if not nan_seen and not all(v == v and abs(v) != float("inf") for v in red):
@@ -1028,8 +1010,6 @@ def train(
                         for sname, v in per_slot_recon(out["recon"], chunk_raw, block_ids, chunk_norm,
                                                        mode=cfg.mode).items():
                             wb_row[f"recon_slot/{sname}"] = v
-                    if logit_kl is not None:
-                        wb_row["train/logit_kl"] = red[3]
                     if grad_norm is not None:
                         wb_row["train/grad_norm_preclip"] = float(grad_norm)
                     for pfx in ("recon", "kl", "mu_norm", "logvar_mean"):
@@ -1051,7 +1031,7 @@ def train(
                 vmetrics = run_validation(
                     vae, chunk_norm, val_loader,
                     mode=cfg.mode, device=device, max_batches=cfg.val_max_batches,
-                    weights=loss_w, lm_head=lm_head if lam > 0 else None,
+                    weights=loss_w,
                 )
                 vmetrics["step"] = step
                 val_history.append(vmetrics)
@@ -1127,7 +1107,7 @@ def train(
             final_val = run_validation(
                 vae, chunk_norm, val_loader,
                 mode=cfg.mode, device=device, max_batches=cfg.val_max_batches,
-                weights=loss_w, lm_head=lm_head if lam > 0 else None,
+                weights=loss_w,
             )
             final_val["step"] = step
 
@@ -1256,8 +1236,6 @@ def main() -> int:
                    help="scale-2: per-block recon multipliers, e.g. '0=4,11=4' (overrides vae.loss_weights.block)")
     p.add_argument("--slot-weight", type=str, default=None,
                    help="scale-2: per-slot multipliers, e.g. 'c_attn_out=0.5,c_fc_out=0.5'")
-    p.add_argument("--terminal-logit-kl", type=float, default=None,
-                   help="scale-2: λ on the terminal-readout KL (overrides vae.loss_weights.terminal_logit_kl)")
     p.add_argument("--no-normalize-weights", action="store_true",
                    help="scale-2: do not rescale the weight grid to mean 1 over active elements")
     p.add_argument("--lr-schedule", choices=LR_SCHEDULES, default=None,
@@ -1333,7 +1311,7 @@ def main() -> int:
         from specdec_af.data.stream import stream_cfg_from
         tcfg.stream = stream_cfg_from(raw_cfg, stage="vae")
     tcfg.loss_weights = loss_weights_from(raw_cfg["vae"].get("loss_weights"), block=args.block_weight,
-                                          slot=args.slot_weight, terminal_logit_kl=args.terminal_logit_kl,
+                                          slot=args.slot_weight,
                                           normalize=False if args.no_normalize_weights else None)
     tcfg.lr_schedule = args.lr_schedule or tr.get("lr_schedule", "constant")
     tcfg.lr_min_ratio = args.lr_min_ratio if args.lr_min_ratio is not None else float(tr.get("lr_min_ratio", 0.1))

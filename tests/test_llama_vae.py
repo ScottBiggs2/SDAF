@@ -29,7 +29,7 @@ _SCRIPT = textwrap.dedent('''
     assert "qkv_out" in SLOT_NAMES and "c_attn_out" not in SLOT_NAMES
 
     # --- loss weights: family slot names, default n_layers from the family
-    grid, summ = L.resolve_loss_weights({"block": {0: 4.0, 15: 4.0}, "slot": {"qkv_out": 0.5}, "terminal_logit_kl": 0.1})
+    grid, summ = L.resolve_loss_weights({"block": {0: 4.0, 15: 4.0}, "slot": {"qkv_out": 0.5}})
     assert grid.shape == (16, D_CHUNK) and set(summ["slot"]) == set(SLOT_NAMES)
     m = build_mask(16)
     assert m.sum().item() == 16 * D_CHUNK - 2 * 15 * 2048
@@ -64,20 +64,6 @@ _SCRIPT = textwrap.dedent('''
     assert d["recon"].shape == (16,) and torch.isfinite(d["recon"]).all()
     ps = L.per_slot_recon(rec, raw, ids, cn, mode="option_d")
     assert set(ps) == set(SLOT_NAMES)
-
-    # --- terminal logit KL on the 128,256-vocab head: chunked == unchunked, grads match
-    head = nn.Linear(2048, 128256, bias=False)
-    for p in head.parameters(): p.requires_grad_(False)
-    idt = torch.full((40,), 15, dtype=torch.long)
-    raw_t = torch.randn(40, D_CHUNK, generator=g) * 0.05
-    rec_t = (raw_t + 0.02 * torch.randn(40, D_CHUNK, generator=g)).requires_grad_(True)
-    k_chunk = L.terminal_logit_kl(rec_t, raw_t, idt, cn, head, mode="option_d", vocab_chunk_items=16)
-    (gc,) = torch.autograd.grad(k_chunk, rec_t)
-    k_full = L.terminal_logit_kl(rec_t, raw_t, idt, cn, head, mode="option_d", vocab_chunk_items=1000)
-    (gf,) = torch.autograd.grad(k_full, rec_t)
-    assert float(k_full) > 0 and abs(float(k_chunk) - float(k_full)) < 1e-4 * max(1.0, float(k_full))
-    torch.testing.assert_close(gc, gf, atol=1e-6, rtol=1e-3)
-    assert float(L.terminal_logit_kl(rec_t, raw_t, torch.zeros(40, dtype=torch.long), cn, head, mode="option_d")) == 0.0
 
     # --- VAE v3 at the Llama chunk width (tiny hidden), 16-block decoder, checkpoint round trip
     vae = TraceVAE(d_latent=32, hidden=48, n_res_blocks=2, n_blocks=16)

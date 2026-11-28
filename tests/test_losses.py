@@ -104,7 +104,7 @@ import pytest  # noqa: E402
 
 from specdec_af.models.chunk_index import D_CHUNK, SLOT_OFFSETS, TERMINAL_BLOCK  # noqa: E402
 from specdec_af.models.chunk_norm import ChunkNorm, build_mask  # noqa: E402
-from specdec_af.training.losses import chunk_recon_loss, resolve_loss_weights, terminal_logit_kl  # noqa: E402
+from specdec_af.training.losses import chunk_recon_loss, resolve_loss_weights  # noqa: E402
 from specdec_af.training.schedule import lr_factor  # noqa: E402
 
 
@@ -120,7 +120,7 @@ def _batch(seed: int = 0, B: int = 24):
 
 def test_loss_weights_default_is_unweighted():
     assert resolve_loss_weights(None)[0] is None
-    assert resolve_loss_weights({"block": {0: 1.0}, "slot": {}, "terminal_logit_kl": 0.1})[0] is None
+    assert resolve_loss_weights({"block": {0: 1.0}, "slot": {}})[0] is None
     cn, raw, rec, bid = _batch()
     ones = build_mask().float()
     for mode in ("option_d", "option_4"):
@@ -160,20 +160,12 @@ def test_weighted_loss_upweights_block():
     assert float(b - a) == pytest.approx(float(3 * per[t].sum() / denom), rel=1e-5)
 
 
-def test_terminal_logit_kl():
-    cn, raw, rec, bid = _batch(B=24)
-    head = torch.nn.Linear(768, 50, bias=False)
-    head.weight.requires_grad_(False)
-    assert float(terminal_logit_kl(raw, raw, bid, cn, head, mode="option_d")) == pytest.approx(0.0, abs=1e-6)
-    rec = rec.clone().requires_grad_(True)
-    kl = terminal_logit_kl(rec, raw, bid, cn, head, mode="option_d")
-    assert float(kl) > 0
-    kl.backward()
-    s, e = SLOT_OFFSETS["boundary_out"]
-    t = bid == TERMINAL_BLOCK
-    assert rec.grad[t, s:e].abs().sum() > 0 and rec.grad[~t].abs().sum() == 0
-    none = terminal_logit_kl(rec[:5], raw[:5], torch.zeros(5, dtype=torch.long), cn, head, mode="option_d")
-    assert float(none) == 0.0
+def test_terminal_logit_kl_removed():
+    """Removed 2026-11-28: > 0 is refused; a 0 left in older configs / checkpoints is dropped."""
+    with pytest.raises(ValueError, match="removed 2026-11-28"):
+        resolve_loss_weights({"block": {0: 4.0}, "terminal_logit_kl": 0.1})
+    grid, summ = resolve_loss_weights({"block": {0: 4.0}, "terminal_logit_kl": 0.0})
+    assert grid is not None and "terminal_logit_kl" not in summ
 
 
 def test_lr_factor():
