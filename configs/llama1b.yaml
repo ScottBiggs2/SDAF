@@ -111,9 +111,9 @@ ldm:
     mlp_hidden: null
     self_attn_mask: full
     mask_prestart: true
-  latent_interface:         # VAE v3: standardize per (block, dim); dead dims pinned (fit from the export's train rows)
+  latent_interface:         # VAE v3: standardize per (block, dim) (fit from the export's train rows)
     standardize: true
-    drop_dead: true
+    drop_dead: false        # 11-28: dead-dim mask retired (dead_dim_ablation_1128.md); keep every dim
     fit_rows: 100000
   loss_weights:
     block: {0: 4.0, 15: 4.0}  # input + terminal block (TERMINAL_BLOCK = 15); "terminal" also accepted as a key

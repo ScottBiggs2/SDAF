@@ -19,7 +19,7 @@ training:
 ldm:                        # DiT v2 on the VAE v2 latents (latents_dir / vae_checkpoint set at submit time)
   latent_interface:         # specdec_af/ldm/dit.py LatentInterface (fitted from export train rows at start)
     standardize: true       # per-(block, dim) (μ − mean) / std, the SD latent-scale trick, per dim
-    drop_dead: true         # dims at the free-bits floor → pinned 0 / decoded to their mean
+    drop_dead: false        # 11-28: mask retired (dead_dim_ablation_1128.md). S2-ldm256-B / -B-flow ran with true
     fit_rows: 100000
   loss_weights:
     block: {0: 4.0, 11: 4.0}  # dit_0 is the costliest DiT splice on S1-ldm256 (ΔCE 0.29, 2× vae_0's 0.14; dit_11 0.25)

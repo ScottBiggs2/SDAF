@@ -41,10 +41,12 @@ deltas). SDPA otherwise.
 (Euler ODE + CFG with the exact training null).
 
 Scale-2 :class:`LatentInterface` (identity by default, so older checkpoints are
-unchanged): the DiT models ``(μ − mean) / std`` per block and dim, with dims the
-VAE left at the free-bits floor ("dead", posterior ≈ prior) pinned to 0 and
-decoded back to their mean — standardizing those would hand the DiT amplified
-noise. ``objective="regress"`` is the deterministic baseline: one forward at
+unchanged): the DiT models ``(μ − mean) / std`` per block and dim. The optional
+dead-dim mask (``drop_dead``) is **off by default since 2026-11-28**
+(``dead_dim_ablation_1128.md``): dims at the free-bits floor are not posterior
+collapse (free bits makes up to the floor free, so they still carry information;
+S2 had AU 256/256), and with the mask on, ``sample`` left masked coordinates at
+ε where training had t·ε. ``objective="regress"`` is the deterministic baseline: one forward at
 t = 1 from a zero input predicts the standardized μ directly.
 """
 from __future__ import annotations
@@ -384,10 +386,11 @@ class LatentInterface(nn.Module):
         return torch.where(self.keep, x * self.std + self.mean, self.mean.expand_as(x))
 
     @torch.no_grad()
-    def fit(self, mu: Tensor, logvar: Tensor, *, standardize: bool = True, drop_dead: bool = True,
+    def fit(self, mu: Tensor, logvar: Tensor, *, standardize: bool = True, drop_dead: bool = False,
             dead_kl: float = 0.11) -> dict:
-        """From export rows ``mu``, ``logvar`` ``[N, n, d]``: mean KL per dim ≤ ``dead_kl`` → dead (the
-        free-bits floor + a margin); ``std`` from μ, clamped. Returns a summary."""
+        """From export rows ``mu``, ``logvar`` ``[N, n, d]``: ``std`` from μ, clamped. ``drop_dead`` (off by
+        default since 11-28, see module docstring): mean KL per dim ≤ ``dead_kl`` → dead (the free-bits
+        floor + a margin). Returns a summary."""
         mu, logvar = mu.double(), logvar.double()
         kl = 0.5 * (mu.pow(2) + logvar.exp() - 1.0 - logvar).mean(0)
         keep = kl > dead_kl if drop_dead else torch.ones_like(kl, dtype=torch.bool)
