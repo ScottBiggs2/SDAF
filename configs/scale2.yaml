@@ -9,7 +9,7 @@ vae:
     block: {0: 4.0, 11: 4.0}  # input + output blocks: the costly single-block substitutions at rev7B
     slot: {}                  # e.g. {c_attn_out: 0.5, c_fc_out: 0.5}
     normalize: true           # weight grid rescaled to mean 1 over active elements → β keeps its meaning
-    terminal_logit_kl: 0.1    # λ · KL(teacher ‖ lm_head(recon terminal slot)); check its share at ~5k steps
+    # terminal_logit_kl (VAE readout KL, λ 0.1 for S2-vae256) removed 2026-11-28
 
 training:
   beta_max: 0.003           # S1-vae256 (β 0.01) left ~900/3,072 dims at the 0.1-nat floor
@@ -18,13 +18,11 @@ training:
 
 ldm:                        # DiT v2 on the VAE v2 latents (latents_dir / vae_checkpoint set at submit time)
   latent_interface:         # specdec_af/ldm/dit.py LatentInterface (fitted from export train rows at start)
-    standardize: true       # per-(block, dim) (μ − mean) / std, the SD latent-scale trick, per dim
-    drop_dead: false        # 11-28: mask retired (dead_dim_ablation_1128.md). S2-ldm256-B / -B-flow ran with true
+    standardize: true       # per-(block, dim) (μ − mean) / std, every dim (the dead-dim mask the S2 DiTs ran with was removed 2026-11-28)
     fit_rows: 100000
   loss_weights:
     block: {0: 4.0, 11: 4.0}  # dit_0 is the costliest DiT splice on S1-ldm256 (ΔCE 0.29, 2× vae_0's 0.14; dit_11 0.25)
-    terminal_logit_kl: 0.1  # decode-through-head KL vs the VAE floor's readout, weighted (1 − t)^head_t_power
-    head_t_power: 2.0
+    # terminal_logit_kl / head_t_power (DiT decode-through-head KL, λ 0.1 for S2-ldm256-B) removed 2026-11-28
   encoder:
     n_blocks: 2             # MDLM blocks 0–1
     trainable: true

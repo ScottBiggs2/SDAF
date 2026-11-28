@@ -317,7 +317,7 @@ def test_train_llama_encoder_policy_and_resume(ldm_latents, trained_run, tmp_pat
     dev = torch.device("cpu")
     pol = {"policy": True, "every_minutes": 0.0, "keep_last": 2, "milestone_fracs": [0.25, 0.5]}
     cfg = _cfg(ldm_latents, trained_run, n_steps=8, val_every_steps=4, checkpoint=pol, precision="bf16",
-               loss_weights={"block": {0: 4.0, "terminal": 4.0}, "terminal_logit_kl": 0.0})
+               loss_weights={"block": {0: 4.0, "terminal": 4.0}})
     s = train_ldm(cfg, trained_run["cache_dir"], tmp_path / "run", device=dev)
     ck_dir = tmp_path / "run" / "checkpoints"
     assert s["complete"] and (ck_dir / "final.pt").exists() and (tmp_path / "run" / "milestones" / "step_00000002.pt").exists()

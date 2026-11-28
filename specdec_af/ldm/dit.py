@@ -41,12 +41,12 @@ deltas). SDPA otherwise.
 (Euler ODE + CFG with the exact training null).
 
 Scale-2 :class:`LatentInterface` (identity by default, so older checkpoints are
-unchanged): the DiT models ``(μ − mean) / std`` per block and dim. The optional
-dead-dim mask (``drop_dead``) is **off by default since 2026-11-28**
-(``dead_dim_ablation_1128.md``): dims at the free-bits floor are not posterior
-collapse (free bits makes up to the floor free, so they still carry information;
-S2 had AU 256/256), and with the mask on, ``sample`` left masked coordinates at
-ε where training had t·ε. ``objective="regress"`` is the deterministic baseline: one forward at
+unchanged): the DiT models ``(μ − mean) / std`` per block and dim, every dim. The
+dead-dim mask (``drop_dead``) was **removed on 2026-11-28** (``dead_dim_ablation_1128.md``):
+dims at the free-bits floor are not posterior collapse (free bits makes up to the
+floor free, so they still carry information; S2 had AU 256/256), and with the mask on,
+``sample`` left masked coordinates at ε where training had t·ε. The ``keep`` buffer
+stays only so pre-11-28 checkpoints load and decode as trained. ``objective="regress"`` is the deterministic baseline: one forward at
 t = 1 from a zero input predicts the standardized μ directly.
 """
 from __future__ import annotations
@@ -364,9 +364,11 @@ class LatentLDM(nn.Module):
 
 
 class LatentInterface(nn.Module):
-    """Raw VAE coordinates ↔ DiT coordinates: per-(block, dim) standardization; dead dims → 0.
+    """Raw VAE coordinates ↔ DiT coordinates: per-(block, dim) standardization.
 
     Buffers ``mean``, ``std`` ``[n, d]`` and ``keep`` ``[n, d]`` bool; the default is the identity.
+    ``keep`` is always all-True for new fits (the dead-dim mask was removed 2026-11-28); a False entry
+    only appears in pre-11-28 checkpoints, where it pins that dim to 0 / decodes it to its mean.
     """
 
     def __init__(self, n_tok: int, d_latent: int) -> None:
@@ -386,24 +388,17 @@ class LatentInterface(nn.Module):
         return torch.where(self.keep, x * self.std + self.mean, self.mean.expand_as(x))
 
     @torch.no_grad()
-    def fit(self, mu: Tensor, logvar: Tensor, *, standardize: bool = True, drop_dead: bool = False,
-            dead_kl: float = 0.11) -> dict:
-        """From export rows ``mu``, ``logvar`` ``[N, n, d]``: ``std`` from μ, clamped. ``drop_dead`` (off by
-        default since 11-28, see module docstring): mean KL per dim ≤ ``dead_kl`` → dead (the free-bits
-        floor + a margin). Returns a summary."""
-        mu, logvar = mu.double(), logvar.double()
-        kl = 0.5 * (mu.pow(2) + logvar.exp() - 1.0 - logvar).mean(0)
-        keep = kl > dead_kl if drop_dead else torch.ones_like(kl, dtype=torch.bool)
-        if standardize:
-            self.mean.copy_(mu.mean(0).float())
-            self.std.copy_(mu.std(0).clamp_min(1e-3).float())
-        else:
-            self.mean.copy_(torch.where(keep, 0.0, mu.mean(0)).float())
-            self.std.fill_(1.0)
-        self.keep.copy_(keep)
-        return {"n_rows": int(mu.shape[0]), "live_dims": int(keep.sum()), "dead_dims": int((~keep).sum()),
-                "live_per_block": keep.sum(1).tolist(), "dead_kl": dead_kl, "standardize": standardize,
-                "std_live_median": float(self.std[keep].median()) if keep.any() else float("nan")}
+    def fit(self, mu: Tensor) -> dict:
+        """Per-(block, dim) standardization from export rows ``mu`` ``[N, n, d]``: ``mean`` and ``std`` of μ
+        (``std`` clamped at 1e-3); every dim kept. Returns a summary."""
+        mu = mu.double()
+        raw_std = mu.std(0)
+        self.mean.copy_(mu.mean(0).float())
+        self.std.copy_(raw_std.clamp_min(1e-3).float())
+        self.keep.fill_(True)
+        return {"n_rows": int(mu.shape[0]), "dims": int(self.keep.numel()),
+                "std_median": float(self.std.median()), "std_min": float(raw_std.min()),
+                "n_std_clamped": int((raw_std < 1e-3).sum())}
 
 
 def count_params(m: nn.Module, trainable_only: bool = False) -> int:

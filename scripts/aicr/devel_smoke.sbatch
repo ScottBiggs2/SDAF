@@ -14,7 +14,7 @@
 #             --n-steps 2000 --beta-anneal-steps 800 --data-source stream --max-wall-minutes 60 --resume none --wandb-project none
 #   resume  : same command with N_STEPS 2200 and --resume auto; proves resume at the checkpoint written by 'vae'
 #   dit     : torchrun --standalone --nproc_per_node=2 -m specdec_af.ldm.train_ldm --config $CONFIG --run-name smoke_dit
-#             --dit-size B --objective flow --terminal-logit-kl 0.0 --vae-checkpoint <smoke_vae final.pt> --n-steps 2000 ...
+#             --dit-size B --objective flow --vae-checkpoint <smoke_vae final.pt> --n-steps 2000 ...
 # Overridable per-gate commands: AUDIT_CMD, PARITY_CMD, BENCH_CMD (full command strings). Smokes run with W&B off
 # (AICR_WANDB=off) unless AICR_WANDB=online is passed. LR / loss-weight sanity runs (4x vs 2x vs flat) are launched
 # separately with train_vae.sbatch-style runs on 2 GPUs; they need no special script.
@@ -84,7 +84,7 @@ for gate in $GATES; do
     dit)
       for sz in $DIT_SIZES; do
         run "dit_${sz}${DIT_TAG:-}" torchrun --standalone --nproc_per_node=2 -m specdec_af.ldm.train_ldm --config "$CONFIG" \
-          --run-name "${DIT_RUN}_${sz}${DIT_TAG:-}" --dit-size "$sz" --objective flow --terminal-logit-kl 0.0 --z-source mu --train-half all --data-source stream \
+          --run-name "${DIT_RUN}_${sz}${DIT_TAG:-}" --dit-size "$sz" --objective flow --z-source mu --train-half all --data-source stream \
           --latents-dir "$SDAF_OUT/latents/$VAE_RUN" --vae-checkpoint "$(aicr_run_dir vae "$VAE_RUN")/checkpoints/final.pt" --n-steps "$SMOKE_N" \
           --val-every-steps 1000 --log-every 50 --max-wall-minutes 60 --wandb-project none ${DIT_EXTRA:-}
       done ;;

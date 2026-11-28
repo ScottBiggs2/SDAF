@@ -1,6 +1,6 @@
 #!/bin/bash
 # Single (non-chained) DiT training job on one full B200 node, 8 GPUs DDP.
-# Plain DiT recipe (plan): OBJECTIVE=flow, TERMINAL_LOGIT_KL=0 (defaults below), Z_SOURCE=mu, TRAIN_HALF=all.
+# Plain DiT recipe (plan): OBJECTIVE=flow (defaults below), Z_SOURCE=mu, TRAIN_HALF=all.
 #
 #   DIT_SIZE=L RUN_NAME=dit_L_plain VAE_CHECKPOINT=/scratch/$USER/specdec_af_llama/outputs/train/vae_v3_main/checkpoints/final.pt \
 #     CONFIG=configs/llama1b.yaml N_STEPS=980000 sbatch scripts/aicr/train_dit.sbatch

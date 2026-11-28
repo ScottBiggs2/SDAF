@@ -77,7 +77,7 @@ stage_eval() {     # == post_vae task lines 2-3 (val, train)
 }
 
 dit() {  # dit <n_steps>   (flags as _train_core.sh stage dit; DiT dims from the tiny config, not --dit-size)
-  python -m specdec_af.ldm.train_ldm --config "$CFG" --run-name dit_e2e --objective flow --terminal-logit-kl 0.0 \
+  python -m specdec_af.ldm.train_ldm --config "$CFG" --run-name dit_e2e --objective flow \
     --z-source mu --train-half all --data-source stream --vae-checkpoint "$VAE_CK" --latents-dir "$LAT" \
     --n-steps "$1" --batch-size 32 --checkpoint-every-steps 2 --resume auto --max-wall-minutes 1400 \
     --wandb-project none --log-every 1 --precision fp32 --cpu

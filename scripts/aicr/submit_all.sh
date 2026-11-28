@@ -135,7 +135,7 @@ phase_post_vae() {
   for sz in L B; do
     if [[ "$sz" == L ]]; then run="$DITL_RUN"; links="$DITL_LINKS"; else run="$DITB_RUN"; links="$DITB_LINKS"; fi
     ENVV+=(STAGE=dit DIT_SIZE="$sz" RUN_NAME="$run" CONFIG="$CONFIG" VAE_CHECKPOINT="$VAE_FINAL" N_STEPS="$DIT_STEPS"
-           OBJECTIVE=flow TERMINAL_LOGIT_KL=0.0 Z_SOURCE=mu TRAIN_HALF=all SEED="$SEED" CHAIN_LEFT="$links"
+           OBJECTIVE=flow Z_SOURCE=mu TRAIN_HALF=all SEED="$SEED" CHAIN_LEFT="$links"
            ON_DONE_CMD="PHASE=post_dit_$sz DRY_RUN=0 $SELF")
     ENVV+=(BATCH_SIZE="$BATCH_SIZE_DIT" LR="$([[ "$sz" == L ]] && echo "$LR_L" || echo "$LR_B")")
     submit "J_DIT_$sz" -J "dit-$sz" "$A/chain.sh"

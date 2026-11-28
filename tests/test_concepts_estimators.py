@@ -292,6 +292,7 @@ def test_cond_velocity_batched_matches_single(tiny_ldm):
     from specdec_af.ldm.train_ldm import load_ldm_checkpoint
     ck = load_ldm_checkpoint(tiny_ldm["checkpoint"])
     ldm, ema = ck["ldm"], ck["ema"]
+    ldm.latents.keep[0, 0] = False   # emulate a pre-11-28 masked checkpoint (new fits keep every dim)
     W = ema.cfg.ctx_len
     T = min(W - 1, ema.cfg.n_positions - 1)
     cv = CondVelocity(ldm, ema, token_cond([[11], [12], []], T, W=W))

@@ -12,7 +12,7 @@
 #   WANDB_PROJECT (specdec-af-llama1b) WANDB_ENTITY WANDB_RUN_GROUP WANDB_TAGS
 #   EXTRA_TRAIN_ARGS   free-form extra CLI args appended verbatim (e.g. "--n-pos 64")
 # vae only:  MODE BETA_MAX BETA_ANNEAL_STEPS FREE_BITS GRAD_CLIP_NORM LR_WARMUP_STEPS DATA_SOURCE (stream)
-# dit only:  DIT_SIZE (B|L, required)  OBJECTIVE (flow)  TERMINAL_LOGIT_KL (0.0)  Z_SOURCE (mu)
+# dit only:  DIT_SIZE (B|L, required)  OBJECTIVE (flow)  Z_SOURCE (mu)
 #            TRAIN_HALF (all)  VAE_CHECKPOINT  LATENTS_DIR  EMA_DECAY  LR_SCHEDULE  PRECISION
 #            DATA_SOURCE  SELF_ATTN_MASK  INFLIGHT_EVERY_STEPS
 # Control:   DRY_RUN=1 prints the command and exits.   SKIP_EPILOGUE=1 skips mirror/wandb sync.
@@ -67,7 +67,6 @@ elif [[ "$STAGE" == "dit" ]]; then
   export LATENTS_DIR
   add --dit-size "$DIT_SIZE"
   add --objective "${OBJECTIVE:-flow}"
-  add --terminal-logit-kl "${TERMINAL_LOGIT_KL:-0.0}"
   add --z-source "${Z_SOURCE:-mu}"
   add --train-half "${TRAIN_HALF:-all}"
   add --data-source "${DATA_SOURCE:-}"

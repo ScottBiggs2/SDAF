@@ -1,12 +1,14 @@
 """Scale-2 DiT changes (specdec_af.ldm.dit / prefix_block / train_ldm / flow).
 
-  1. LatentInterface: identity by default; fit pins dead (prior-like) dims to 0 and decodes them to
-     their mean; live dims round-trip.
+  1. LatentInterface: identity by default; fit standardizes every dim (no dead-dim mask since
+     2026-11-28) and round-trips; a legacy (pre-11-28) ``keep`` mask still pins / decodes to the mean.
   2. Weighted flow loss: all-ones weights = the plain mean; block weights act per block.
   3. MDLM encoder with n_blocks = 2 equals the full model's block-1 output; block 0 unchanged.
-  4. Training with the latent interface, block weights, decode-through-head KL, cosine LR and a
-     trainable 2-block encoder: runs, saves the interface, samples come back in raw coordinates.
+  4. Training with the latent interface, block weights, cosine LR and a trainable 2-block encoder:
+     runs, saves the interface, samples come back in raw coordinates.
   5. The regression baseline trains and samples deterministically (noise-independent).
+  6. The options removed on 2026-11-28 (``drop_dead``, ``dead_kl``, DiT ``terminal_logit_kl`` > 0) are
+     refused; their false / zero values (older configs) are accepted.
 """
 from __future__ import annotations
 
@@ -30,18 +32,17 @@ def test_latent_interface_fit_and_roundtrip():
     assert lat.is_identity and torch.equal(lat.encode(z), z) and torch.equal(lat.decode(z), z)
     g = torch.Generator().manual_seed(0)
     mu = 3.0 + 2.0 * torch.randn(4000, 2, 4, generator=g)
-    lv = torch.full_like(mu, -4.0)
-    mu[:, 1, 2] = 0.01 * torch.randn(4000, generator=g)  # posterior ≈ prior → dead
-    lv[:, 1, 2] = 0.0
-    summ = lat.fit(mu, lv, standardize=True, drop_dead=True, dead_kl=0.11)
-    assert summ["dead_dims"] == 1 and not lat.keep[1, 2] and lat.keep.sum() == 7
+    mu[:, 1, 2] = 0.01 * torch.randn(4000, generator=g)  # a near-prior dim: still kept and standardized
+    summ = lat.fit(mu)
+    assert lat.keep.all() and summ["dims"] == 8 and summ["n_rows"] == 4000 and summ["n_std_clamped"] == 0
+    x = lat.encode(mu[:2000])
+    assert float(x.mean(0).abs().max()) < 0.15 and float((x.std(0) - 1).abs().max()) < 0.15
+    torch.testing.assert_close(lat.decode(x), mu[:2000], rtol=1e-5, atol=1e-5)
+    # Legacy checkpoint: a False entry in ``keep`` (written before 11-28) pins x to 0 and decodes to the mean.
+    lat.keep[1, 2] = False
     x = lat.encode(mu[:100])
     assert torch.all(x[:, 1, 2] == 0)
-    live = lat.keep
-    assert abs(float(x[:, live].mean())) < 0.3 and 0.7 < float(x[:, live].std()) < 1.3
-    back = lat.decode(x)
-    torch.testing.assert_close(back[:, live], mu[:100][:, live], rtol=1e-5, atol=1e-5)
-    assert torch.allclose(back[:, 1, 2], lat.mean[1, 2].expand(100))
+    assert torch.allclose(lat.decode(x)[:, 1, 2], lat.mean[1, 2].expand(100))
 
 
 def test_weighted_rf_loss():
@@ -84,20 +85,21 @@ def _cfg(ldm_latents, trained_run, **kw) -> LDMTrainConfig:
 
 def test_train_scale2_dit(ldm_latents, trained_run, tmp_path):
     cfg = _cfg(ldm_latents, trained_run, lr_schedule="cosine", lr_min_ratio=0.1,
-               latent_interface={"standardize": True, "drop_dead": True, "fit_rows": 40},
-               loss_weights={"block": {11: 4.0}, "terminal_logit_kl": 0.1, "head_t_power": 2.0},
+               latent_interface={"standardize": True, "fit_rows": 40},
+               loss_weights={"block": {11: 4.0}},
                encoder=dict(init="random", vocab_size=50258, hidden_dim=32, n_heads=4, cond_dim=8, n_blocks=2,
                             trainable=True, lr_mult=0.1))
     summary = train_ldm(cfg, trained_run["cache_dir"], tmp_path / "run", device=torch.device("cpu"))
     assert summary["complete"]
     with open(tmp_path / "run" / "training_log.csv") as fh:
         rows = list(csv.DictReader(fh))
-    assert all(np.isfinite(float(r["head_kl"])) for r in rows)
+    assert "head_kl" not in rows[0] and all(np.isfinite(float(r["loss"])) for r in rows)
     lrs = [float(r["lr"]) for r in rows]
     assert lrs[-1] < lrs[2]  # cosine decay after warmup
     ck = load_ldm_checkpoint(tmp_path / "run" / "checkpoints" / "final.pt")
     ldm = ck["ldm"]
-    assert not ldm.latents.is_identity and 0 < ck["raw"]["latent_interface_fit"]["n_rows"] <= 40
+    assert not ldm.latents.is_identity and ldm.latents.keep.all()
+    assert 0 < ck["raw"]["latent_interface_fit"]["n_rows"] <= 40
     assert ldm.encoder.n_blocks == 2 and ck["raw"]["encoder"] is not None
     assert ck["train_state"]["optimizer"]["param_groups"][1]["lr"] == pytest.approx(
         ck["train_state"]["optimizer"]["param_groups"][0]["lr"] * 0.1)
@@ -106,9 +108,7 @@ def test_train_scale2_dit(ldm_latents, trained_run, tmp_path):
     cond = {"ids": torch.full((2, ck["config"].condition["W"]), 50257), "T": torch.tensor([40, 50])}
     cond["visible"] = torch.zeros_like(cond["ids"], dtype=torch.bool)
     z = ldm.sample(cond, torch.randn(2, 12, ldm.dit.cfg.d_latent), steps=2, dit=ck["ema"])
-    dead = ~ldm.latents.keep
-    if dead.any():  # dead dims come back as their mean (raw coordinates)
-        torch.testing.assert_close(z[:, dead], ldm.latents.mean[dead].expand(2, -1))
+    assert z.shape == (2, 12, ldm.dit.cfg.d_latent) and torch.isfinite(z).all()
 
 
 def test_train_regress_baseline(ldm_latents, trained_run, tmp_path):
@@ -123,6 +123,19 @@ def test_train_regress_baseline(ldm_latents, trained_run, tmp_path):
     a = ldm.sample(cond, torch.randn(2, 12, ldm.dit.cfg.d_latent), dit=ck["ema"])
     b = ldm.sample(cond, torch.randn(2, 12, ldm.dit.cfg.d_latent), dit=ck["ema"])
     torch.testing.assert_close(a, b)
-    with pytest.raises(ValueError, match="objective"):
-        train_ldm(_cfg(ldm_latents, trained_run, objective="regress", loss_weights={"terminal_logit_kl": 0.1}),
-                  trained_run["cache_dir"], tmp_path / "run2", device=torch.device("cpu"))
+
+
+@pytest.mark.parametrize("kw", [dict(latent_interface={"standardize": True, "drop_dead": True}),
+                                dict(latent_interface={"standardize": True, "dead_kl": 0.11}),
+                                dict(loss_weights={"block": {11: 4.0}, "terminal_logit_kl": 0.1})])
+def test_removed_options_refused(ldm_latents, trained_run, tmp_path, kw):
+    with pytest.raises(ValueError, match="removed 2026-11-28"):
+        train_ldm(_cfg(ldm_latents, trained_run, **kw), trained_run["cache_dir"], tmp_path / "run",
+                  device=torch.device("cpu"))
+
+
+def test_removed_options_zero_accepted():
+    from specdec_af.ldm.train_ldm import check_removed_options
+    check_removed_options(LDMTrainConfig(latents_dir="unused", latent_interface={"standardize": True, "drop_dead": False},
+                                         loss_weights={"block": {11: 4.0}, "terminal_logit_kl": 0.0,
+                                                       "head_t_power": 2.0}))

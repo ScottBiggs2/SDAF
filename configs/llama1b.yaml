@@ -47,8 +47,7 @@ vae:
   loss_weights:           # S2 recipe with the terminal block mapped 11 → 15 (Phase-0c loss-weight sanity may revise)
     block: {0: 4.0, 15: 4.0}
     slot: {}              # keys: the family's slot names, e.g. {qkv_out: 0.5, gate_out: 0.5}
-    normalize: true
-    terminal_logit_kl: 0.1  # KL(teacher ‖ tied-lm_head(recon terminal slot)); vocab matmul chunked over items
+    normalize: true       # (terminal_logit_kl removed 2026-11-28; sweep arms before then trained with λ 0.1)
 
 chunk_norm:
   std_floor_rel: null     # optional robust clamp (floor each (block, slot) std at rel × slot median); OFF unless
@@ -111,13 +110,11 @@ ldm:
     mlp_hidden: null
     self_attn_mask: full
     mask_prestart: true
-  latent_interface:         # VAE v3: standardize per (block, dim) (fit from the export's train rows)
+  latent_interface:         # VAE v3: standardize per (block, dim), every dim (fit from the export's train rows)
     standardize: true
-    drop_dead: false        # 11-28: dead-dim mask retired (dead_dim_ablation_1128.md); keep every dim
     fit_rows: 100000
   loss_weights:
     block: {0: 4.0, 15: 4.0}  # input + terminal block (TERMINAL_BLOCK = 15); "terminal" also accepted as a key
-    terminal_logit_kl: 0.0    # plain DiT: no lm_head / teacher logits on the training path
   flow:
     t_logit_mean: 0.0
     t_logit_std: 1.0

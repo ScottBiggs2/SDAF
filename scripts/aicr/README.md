@@ -64,7 +64,7 @@ All under `/scratch/$USER/specdec_af_llama/` (30-day purge!):
 
 - **Start by hand:** `STAGE=vae RUN_NAME=vae_v3_main CONFIG=configs/llama1b.yaml N_STEPS=3910000 BETA_ANNEAL_STEPS=1564000 CHAIN_LEFT=3 sbatch -J vae-main scripts/aicr/chain.sh`
   (DiT: `STAGE=dit DIT_SIZE=L RUN_NAME=dit_L_plain VAE_CHECKPOINT=... N_STEPS=980000 ...`). Defaults for the plain DiT recipe:
-  `OBJECTIVE=flow TERMINAL_LOGIT_KL=0.0 Z_SOURCE=mu TRAIN_HALF=all`.
+  `OBJECTIVE=flow Z_SOURCE=mu TRAIN_HALF=all`.
 - **Each link** is 24 h (`--time=24:00:00`), trainer `MAX_WALL_MINUTES=1400`, `--exclusive`, 8 GPU, 112 CPU, `--mem=1200G`, `--no-requeue`.
   It queues its successor (`afterany`) before training, then trains with `RESUME=auto`.
 - **Resume after a crash / dead chain:** resubmit the same command (same `RUN_NAME`); `RESUME=auto` takes the latest resume checkpoint.
@@ -95,7 +95,7 @@ If the bench says 2.0B VAE positions miss two links (44 h of training), reduce `
 ## Assumptions about other packages
 
 - Trainers accept the old CLI flags (`--config --run-name --n-steps --beta-anneal-steps --resume auto --max-wall-minutes --data-source
-  --wandb-project --dit-size --objective --terminal-logit-kl --z-source --train-half --vae-checkpoint ...`), are launched by `torchrun`, handle
+  --wandb-project --dit-size --objective --z-source --train-half --vae-checkpoint ...`), are launched by `torchrun`, handle
   rank/world, and take `--dit-size L`. `BATCH_SIZE` is passed through unchanged (global vs per-rank is the trainer's definition).
 - Configs expand `${SDAF_ROOT}` (and `${SCRATCH}`, which we set to the same root). `configs/llama1b.yaml` and the sweep yamls exist.
 - `mirror_to_work.sh <run_dir>` (env `STAGE RUN_NAME RUN_DIR` set) copies and sha256-verifies; nonzero exit on mismatch.

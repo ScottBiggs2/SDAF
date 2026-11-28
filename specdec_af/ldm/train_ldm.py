@@ -28,8 +28,8 @@ Outputs under ``${output_dir}/ldm/{run_name}/``:
 **Llama-3.2-1B family** (``SPECDEC_FAMILY=llama32_1b``; encoder ``type: llama_layers``): the conditioner is
 :class:`~specdec_af.ldm.prefix_block.LlamaPrefixEncoder` (frozen Llama embeddings + a learned [MASK] vector + the
 first two Llama layers, fine-tuned at ``encoder.lr_mult`` × the DiT lr, bidirectional). **Plain DiT** (the
-Llama-1B recipe): ``objective: flow`` with ``loss_weights.terminal_logit_kl: 0`` needs no ``lm_head`` and no
-teacher logits on the training path (only rank 0's in-flight eval holds a head, shared with the producer).
+Llama-1B recipe; the only DiT recipe since the decode-through-head KL was removed 2026-11-28): ``objective: flow``
+needs no ``lm_head`` and no teacher logits on the training path (only rank 0's in-flight eval holds a head, shared with the producer).
 
 **DDP** (``torchrun --nproc_per_node=8 -m specdec_af.ldm.train_ldm``; helpers in :mod:`specdec_af.utils.dist`):
 ``batch_size`` is per rank, global batch = ``batch_size × world``; each rank owns its stream
@@ -71,7 +71,6 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from specdec_af.utils.precision import readout
 from specdec_af.ldm.data import (
     HOLES,
     NULL,
@@ -86,7 +85,7 @@ from specdec_af.ldm.data import (
     resolve_window,
 )
 from specdec_af.ldm.dit import DiTConfig, LatentDiT, LatentLDM, count_params
-from specdec_af.ldm.flow import interpolate, logit_normal_t, mse_per_sample, rf_loss, velocity_target, x0_hat
+from specdec_af.ldm.flow import interpolate, logit_normal_t, mse_per_sample, rf_loss, velocity_target
 from specdec_af.ldm.prefix_block import (
     LLAMA_BUCKET_CAPS,
     LLAMA_MASK_ID,
@@ -159,8 +158,8 @@ class LDMTrainConfig:
     inflight_sampler_steps: int = 25       # Euler steps for in-flight samples (post-hoc suite uses sampler.steps)
     inflight_weights: str = "ema"          # "ema" (what the suite scores; lags early at decay 0.9999) | "raw"
     objective: str = "flow"                # scale-2: "flow" (rectified flow) | "regress" (deterministic μ baseline)
-    latent_interface: dict = field(default_factory=dict)  # scale-2: {standardize, drop_dead, dead_kl, fit_rows}
-    loss_weights: dict = field(default_factory=dict)      # scale-2: {block: {11: 4}, terminal_logit_kl: λ, head_t_power}
+    latent_interface: dict = field(default_factory=dict)  # scale-2: {standardize, fit_rows} (drop_dead removed 11-28)
+    loss_weights: dict = field(default_factory=dict)      # scale-2: {block: {11: 4}} (terminal_logit_kl removed 11-28)
     global_batch: int | None = None        # elastic: positions per optimizer step over ALL ranks (batch_size is then derived per rank)
     micro_batch: int | None = None         # elastic: positions per forward/backward (gradient-accumulation unit)
     wsd_decay_frac: float = 0.15           # lr_schedule="wsd": decay length / n_steps (and / steps-so-far when triggered early)
@@ -247,62 +246,35 @@ def flow_weights(cfg: LDMTrainConfig, ldm: LatentLDM) -> torch.Tensor | None:
     return blk[:, None].to(lat.keep.device) * lat.keep.float()
 
 
+REMOVED_1128 = "removed 2026-11-28 (dead_dim_ablation_1128.md)"
+
+
+def check_removed_options(cfg: "LDMTrainConfig") -> None:
+    """Refuse the options removed on 2026-11-28: the dead-dim mask (``latent_interface.drop_dead`` /
+    ``dead_kl``) and the decode-through-head KL (``loss_weights.terminal_logit_kl`` > 0). A false / zero
+    value is accepted (configs and checkpoints written before the removal carry it); ``head_t_power``
+    is ignored."""
+    li, lw = cfg.latent_interface or {}, cfg.loss_weights or {}
+    if li.get("drop_dead") or "dead_kl" in li:
+        raise ValueError(f"latent_interface.drop_dead / dead_kl: the dead-dim mask was {REMOVED_1128}")
+    if float(lw.get("terminal_logit_kl", 0.0) or 0.0) > 0:
+        raise ValueError(f"loss_weights.terminal_logit_kl: the DiT decode-through-head KL was {REMOVED_1128}")
+
+
 def fit_latent_interface(cfg: LDMTrainConfig, ldm: LatentLDM, table: LatentTable) -> dict | None:
-    """Fit :class:`LatentInterface` from the export's train rows (``latent_interface`` config); dead =
-    mean KL ≤ the VAE's free-bits floor + 0.01 unless ``dead_kl`` is given."""
+    """Fit the per-(block, dim) standardization of :class:`LatentInterface` from the export's train rows
+    (``latent_interface: {standardize: true, fit_rows}``); identity otherwise."""
     li = cfg.latent_interface or {}
-    if not (li.get("standardize") or li.get("drop_dead")):
+    if not li.get("standardize"):
         return None
     rows = table.train_rows()
     rng = np.random.default_rng(cfg.seed)
     n = min(int(li.get("fit_rows", 100_000)), len(rows))
     rows = np.sort(rng.choice(rows, size=n, replace=False))
     mu = torch.from_numpy(np.asarray(table.mu[rows], dtype=np.float32))
-    lv = torch.from_numpy(np.asarray(table.logvar[rows], dtype=np.float32))
-    dead_kl = li.get("dead_kl")
-    if dead_kl is None:
-        fb = 0.0
-        if cfg.vae_checkpoint:
-            from specdec_af.training.checkpoint import load_vae_checkpoint
-            fb = float(load_vae_checkpoint(cfg.vae_checkpoint)["training_config"].get("free_bits", 0.0) or 0.0)
-        dead_kl = fb + 0.01
-    summ = ldm.latents.fit(mu, lv, standardize=bool(li.get("standardize", False)),
-                           drop_dead=bool(li.get("drop_dead", False)), dead_kl=float(dead_kl))
+    summ = ldm.latents.fit(mu)
     print(f"latent interface: {summ}", flush=True)
     return summ
-
-
-class HeadLoss:
-    """Scale-2 decode-through-head auxiliary loss on block 11: the x₀ estimate ``z_t − t·v`` (decoded to
-    raw VAE coordinates) → frozen VAE decoder → ``lm_head`` on the terminal slot; KL against the VAE
-    floor's readout ``lm_head(decode(μ₁₁))`` (the DiT's own ceiling), weighted per item by
-    ``(1 − t)^head_t_power`` so near-pure-noise estimates count little."""
-
-    def __init__(self, vae, chunk_norm, mode: str, lm_head, *, t_power: float = 2.0) -> None:
-        self.vae, self.chunk_norm, self.mode, self.lm_head, self.t_power = vae, chunk_norm, mode, lm_head, t_power
-        for m in (vae, lm_head):
-            for p in m.parameters():
-                p.requires_grad_(False)
-
-    def _logits(self, z11: torch.Tensor) -> torch.Tensor:
-        from specdec_af.models.chunk_index import SLOT_OFFSETS, TERMINAL_BLOCK
-        bid = torch.full((z11.shape[0],), TERMINAL_BLOCK, dtype=torch.long, device=z11.device)
-        rec = self.vae.decode(z11, bid)
-        if self.mode == "option_4":
-            rec = self.chunk_norm.invert_per_item(rec, bid)
-        s, e = SLOT_OFFSETS["boundary_out"]
-        return readout(self.lm_head, rec[:, s:e])
-
-    def __call__(self, ldm: LatentLDM, z_t: torch.Tensor, t: torch.Tensor, v: torch.Tensor,
-                 z0_raw: torch.Tensor) -> torch.Tensor:
-        from specdec_af.models.chunk_index import TERMINAL_BLOCK
-        x0 = ldm.latents.decode(x0_hat(z_t, t, v.float()))[:, TERMINAL_BLOCK]
-        lq = F.log_softmax(self._logits(x0), -1)
-        with torch.no_grad():
-            lp = F.log_softmax(self._logits(z0_raw[:, TERMINAL_BLOCK]), -1)
-        kl = (lp.exp() * (lp - lq)).sum(-1)
-        w = (1.0 - t[:, TERMINAL_BLOCK]).clamp(min=0.0).pow(self.t_power)
-        return (w * kl).sum() / w.sum().clamp_min(1e-8)
 
 
 def _bucket_m(m: torch.Tensor, regime: torch.Tensor, W: int) -> list[str]:
@@ -524,6 +496,7 @@ def _any_rank(flag: bool, device) -> bool:
 
 def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device: torch.device,
               resume_from: Path | str | None = None, gpt2=None) -> dict:
+    check_removed_options(cfg)
     rank, world = D.rank(), D.world_size()
     main = D.is_main()
     # Elastic batch plan (see training/elastic.py): with cfg.global_batch the per-rank batch is global / world and the step
@@ -656,19 +629,8 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
         if fit is not None:
             meta["latent_interface_fit"] = fit
     fw = flow_weights(cfg, ldm)
-    lam = float((cfg.loss_weights or {}).get("terminal_logit_kl", 0.0) or 0.0)
-    head = None
-    if lam > 0:
-        if cfg.objective != "flow":
-            raise ValueError("terminal_logit_kl needs objective='flow' (it uses the x₀ estimate)")
-        from specdec_af.training.checkpoint import load_vae_checkpoint
-        head_lm = producer.model.lm_head if producer is not None else _load_lm_head(device)
-        hv = load_vae_checkpoint(cfg.vae_checkpoint, device=device)
-        head = HeadLoss(hv["vae"].eval(), hv["chunk_norm"].to(device), hv["mode"], head_lm,
-                        t_power=float(cfg.loss_weights.get("head_t_power", 2.0)))
-    _p(f"loss: objective={cfg.objective}  block/dim weights={'on' if fw is not None else 'off'}  "
-       f"terminal_logit_kl={lam}{'  (plain DiT: no lm_head / teacher logits on the training path)' if lam == 0 else ''}"
-       f"  lr_schedule={cfg.lr_schedule}  precision={cfg.precision}", flush=True)
+    _p(f"loss: objective={cfg.objective}  block weights={'on' if fw is not None else 'off'}  "
+       f"lr_schedule={cfg.lr_schedule}  precision={cfg.precision}", flush=True)
     ldm.dit.train()
     # Single-forward DDP over the DiT + trainable conditioner. Buffers (latent interface) are static and set
     # identically on every rank, so no per-step buffer broadcast.
@@ -725,8 +687,6 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
         return v
 
     fields = ["step", "epoch", "lr", "loss", "loss_null", "loss_suffix", "loss_holes", "loss_spans", "grad_norm", "per_token_t"]
-    if head is not None:
-        fields.append("head_kl")
     csv_logger = (CSVLogger(output_dir / "training_log.csv", fields, resume_step=step if resume_path is not None else None)
                   if main else None)
     inflight = None
@@ -804,7 +764,7 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
             eps_full = torch.randn(z0_full.shape, generator=g).to(device)
             opt.zero_grad(set_to_none=True)
             bsz = z0_full.shape[0]
-            pers, loss_acc, hk_acc = [], None, None
+            pers, loss_acc = [], None
             for mb in range(plan.n_micro):
                 if plan.n_micro > 1:
                     sl = slice(mb * plan.micro, (mb + 1) * plan.micro)
@@ -815,7 +775,6 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
                 # DDP: all-reduce only on the last micro-batch (no_sync accumulates local grads)
                 sync_ctx = model.no_sync() if (world > 1 and mb < plan.n_micro - 1) else contextlib.nullcontext()
                 with sync_ctx:
-                    head_kl = None
                     if cfg.objective == "regress":
                         with autocast(cfg.precision, device):
                             v = model(torch.zeros_like(z0), torch.ones_like(t), bm)
@@ -826,9 +785,6 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
                             v = model(z_t, t, bm)
                         per = rf_loss(v.float(), z0, eps, fw)
                     loss = per.mean()
-                    if head is not None:
-                        head_kl = head(ldm, z_t, t, v, bm["z0"])
-                        loss = loss + lam * head_kl
                     (loss / plan.n_micro if plan.n_micro > 1 else loss).backward()
                 if plan.n_micro > 1:
                     pers.append(per.detach())
@@ -866,8 +822,6 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
                            "loss_spans": rl["spans"],
                            "grad_norm": float(gn) if gn is not None else float("nan"),
                            "per_token_t": int(bool((t != t[:, :1]).any()))}
-                    if head_kl is not None:
-                        row["head_kl"] = head_kl.item()
                     csv_logger.log(row)
                     extra = {f"train/loss_block/b{j:02d}": float(x) for j, x in enumerate(blk)}
                     now = time.time()
@@ -971,7 +925,7 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
                            vae_checkpoint=cfg.vae_checkpoint, latents_dir=cfg.latents_dir, world=world,
                            global_batch=gbs, n_params_dit=n_params, n_params_encoder_trainable=n_enc,
                            encoder_source=ldm.encoder.source, objective=cfg.objective,
-                           terminal_logit_kl=lam, wall_seconds=summary["wall_seconds"])
+                           wall_seconds=summary["wall_seconds"])
     wb.summary({"complete": complete, "n_steps_completed": step})
     wb.finish()
     _p(f"\nDONE  step={step}/{total_steps}  complete={complete}  wall={summary['wall_seconds']:.1f}s", flush=True)
@@ -1025,8 +979,6 @@ def main() -> int:
                    help="lr_schedule=wsd: start the decay at this step (default: touch <run_dir>/DECAY_NOW, or the nominal end)")
     p.add_argument("--dit-size", choices=sorted(DIT_SIZES), default=None,
                    help="scale-2: DiT preset (S = rev-8 default, B = 768-d / 12 heads, L = 24 layers / 1024-d / 16 heads); overrides ldm.dit dims")
-    p.add_argument("--terminal-logit-kl", type=float, default=None,
-                   help="scale-2: λ of the decode-through-head KL (overrides ldm.loss_weights; 0 = off, e.g. regress)")
     p.add_argument("--cpu", action="store_true")
     args = p.parse_args()
 
@@ -1047,8 +999,6 @@ def main() -> int:
     )
     if args.dit_size:
         cfg.dit = {**cfg.dit, **DIT_SIZES[args.dit_size]}
-    if args.terminal_logit_kl is not None:
-        cfg.loss_weights = {**(cfg.loss_weights or {}), "terminal_logit_kl": args.terminal_logit_kl}
     cfg.condition = {**cfg.condition, **CONDITION_PRESETS[args.condition_preset]}
     if args.self_attn_mask:
         cfg.dit = {**cfg.dit, "self_attn_mask": args.self_attn_mask}
