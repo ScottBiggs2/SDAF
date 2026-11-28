@@ -103,6 +103,11 @@ else
   echo "chain: CHAIN_LEFT exhausted; no successor queued"
 fi
 
+# One-time data prologue (full-corpus tokenization + cache on this node); idempotent, a no-op once the data exist.
+if [[ "${DRY_RUN:-0}" != "1" && -f "$SDAF_REPO/scripts/explorer/prep_full_data.sh" ]]; then
+  bash "$SDAF_REPO/scripts/explorer/prep_full_data.sh" || { echo "chain: data prologue FAILED" >&2; exit 5; }
+fi
+
 T0=$(date +%s)
 set +e
 bash "$SDAF_REPO/scripts/aicr/_train_core.sh"
