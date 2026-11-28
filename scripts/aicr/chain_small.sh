@@ -36,6 +36,7 @@
 #SBATCH --error=/scratch/%u/specdec_af_llama/logs/%x-%j.err
 #SBATCH --no-requeue
 set -euo pipefail
+LINK_T0=$(date +%s)
 
 STAGE="${STAGE:?set STAGE=vae|dit}"
 RUN_NAME="${RUN_NAME:?set RUN_NAME}"
@@ -106,6 +107,15 @@ if (( CHAIN_LEFT > 1 )); then
 else
   echo "chain: CHAIN_LEFT exhausted; no successor queued"
 fi
+
+# One-time data prologue (full-corpus tokenization + cache on this node); idempotent, a no-op once the data exist.
+if [[ "${DRY_RUN:-0}" != "1" && -f "$SDAF_REPO/scripts/explorer/prep_full_data.sh" ]]; then
+  bash "$SDAF_REPO/scripts/explorer/prep_full_data.sh" || { echo "chain: data prologue FAILED" >&2; exit 5; }
+fi
+# The trainer's wall budget counts from ITS start: take what the prologue used off this link's budget.
+LINK_ELAPSED_MIN=$(( ($(date +%s) - LINK_T0) / 60 ))
+export MAX_WALL_MINUTES=$(( MAX_WALL_MINUTES - LINK_ELAPSED_MIN )); (( MAX_WALL_MINUTES < 10 )) && MAX_WALL_MINUTES=10
+echo "chain: link budget: MAX_WALL_MINUTES=$MAX_WALL_MINUTES (prologue used ${LINK_ELAPSED_MIN} min)"
 
 T0=$(date +%s)
 set +e
