@@ -1,8 +1,8 @@
 """Scale-2 substitution comparison figures (S2 VAE vs DiT head-KL vs DiT flow-only), shared colour scales.
 
 Reads <root>/figs/<run>/metrics.json (substitution outputs) and writes to <root>/s2out/:
-per_block.png (single-block ΔCE / Δppl / acceptance), grid_dce.png, grid_dppl.png (logit-lens grids,
-single-block square above the all-block rows), table.json.
+per_block.png (single-block ΔCE / Δppl / acceptance), grid_{dce,dppl}.png (logit-lens single-block
+squares) and grid_{dce,dppl}_stack.png (all-block rows, own scale), table.json.
 
     python scripts/figures/s2_compare.py <root>/figs <root>/s2out
 """
@@ -46,12 +46,17 @@ def per_block():
     for a in axes:
         a.set_xticks(range(J))
     axes[0].legend(frameon=False)
-    fig.suptitle("Single-block substitution at block b (val, 5k positions)", x=0.01, ha="left", fontweight="bold")
+    fig.suptitle("Single-block substitution at block b (val, 5k positions)", fontweight="bold")
     fig.tight_layout(); fig.savefig(OUT / "per_block.png"); plt.close(fig)
 
 
+def mid(fig):
+    """Figure-x centre of the three heatmap panels (excludes the colorbar)."""
+    return (fig.axes[0].get_position().x0 + fig.axes[2].get_position().x1) / 2
+
+
 def grid(metric):
-    LAB = {"stack_closed": "closed", "stack_open": "open", "dit_stack": "real emb.", "dit_stack_open": "open"}
+    LAB = {"stack_closed": "closed", "stack_open": "open", "dit_stack": "spliced", "dit_stack_open": "open"}
     sqs, sts = [], []
     for name, C, p, st, so, *_ in SER:
         clean = np.array(C["clean"]["lens_ce"], dtype=float)
@@ -61,36 +66,45 @@ def grid(metric):
         sqs.append(sq)
         sts.append((np.array([f(np.array(C[c]["lens_ce"], dtype=float)) for c in (st, so)]), [LAB[st], LAB[so]]))
     fin = lambda arrs: np.concatenate([a[np.isfinite(a)] for a in arrs])
+    v1, v2 = np.abs(fin(sqs)).max(), np.abs(fin([s for s, _ in sts])).max()
     if metric == "dce":
-        v1, v2 = np.abs(fin(sqs)).max(), np.abs(fin([s for s, _ in sts])).max()
         n1, n2 = Normalize(-v1, v1), Normalize(-v2, v2)
-        title, fmt = "logit-lens ΔCE on the true token vs clean (nats)", "{:.2f}"
+        title, fmt = "logit-lens ΔCE on the true token vs clean (nats)", "{:.2f}".format
     else:
-        v1, v2 = np.abs(fin(sqs)).max(), np.abs(fin([s for s, _ in sts])).max()
         n1 = SymLogNorm(1.0, vmin=-v1, vmax=v1, base=10); n2 = SymLogNorm(1.0, vmin=-v2, vmax=v2, base=10)
-        title, fmt = "logit-lens Δppl on the true token vs clean (symlog)", "{:.0f}"
-    fig = plt.figure(figsize=(19, 9.4))
-    gs = fig.add_gridspec(2, 4, height_ratios=[J, 2.4], width_ratios=[1, 1, 1, 0.04], hspace=0.28, wspace=0.3)
+        title = "logit-lens Δppl on the true token vs clean (symlog)"
+        fmt = lambda v: f"{v / 1e3:.1f}k" if 1e3 <= abs(v) < 1e4 else f"{v / 1e3:.0f}k" if abs(v) >= 1e4 else f"{v:.0f}"
     def ann(a, M, im, cols=None):
         for r in range(M.shape[0]):
             for c in (range(M.shape[1]) if cols is None else cols):
                 if np.isfinite(M[r, c]):
                     rgb = np.array(im.cmap(im.norm(M[r, c]))[:3])
-                    a.text(c, r, fmt.format(M[r, c]), ha="center", va="center", fontsize=7,
+                    a.text(c, r, fmt(M[r, c]), ha="center", va="center", fontsize=7,
                            color="black" if rgb @ [0.299, 0.587, 0.114] > 0.5 else "white")
-    for i, (sq, (st, lab), s) in enumerate(zip(sqs, sts, SER)):
+    # Square single-block grids, one shared scale across runs.
+    fig = plt.figure(figsize=(19, 7.6))
+    gs = fig.add_gridspec(1, 4, width_ratios=[1, 1, 1, 0.04], wspace=0.3)
+    for i, (sq, s) in enumerate(zip(sqs, SER)):
         a = fig.add_subplot(gs[0, i]); a.grid(False)
-        im1 = a.imshow(sq, cmap="RdBu_r", norm=n1, aspect="auto"); ann(a, sq, im1, [J - 1])
-        a.set_xticks(range(J)); a.set_yticks(range(J), [f"@{b}" for b in range(J)])
-        a.set_title(f"{s[0]}: block b substituted alone", fontweight="bold", fontsize=10)
+        im = a.imshow(sq, cmap="RdBu_r", norm=n1, aspect="auto"); ann(a, sq, im, [J - 1])
+        a.set_xticks(range(J)); a.set_yticks(range(J), [f"{s[2]}_{b}" for b in range(J)])
+        a.set_title(s[0], fontweight="bold", fontsize=10)
         a.set_xlabel("measured at output of block")
-        a2 = fig.add_subplot(gs[1, i]); a2.grid(False)
-        im2 = a2.imshow(st, cmap="RdBu_r", norm=n2, aspect="auto"); ann(a2, st, im2)
-        a2.set_xticks(range(J)); a2.set_yticks(range(2), lab, fontsize=8)
-        a2.set_title("all 12 blocks substituted (own scale)", fontsize=9)
-    fig.colorbar(im1, cax=fig.add_subplot(gs[0, 3])); fig.colorbar(im2, cax=fig.add_subplot(gs[1, 3]))
-    fig.suptitle(title + " — shared scales across runs; labelled column = final block", x=0.01, ha="left", fontweight="bold")
+    fig.colorbar(im, cax=fig.add_subplot(gs[0, 3]))
+    fig.suptitle(title + " — single block b substituted", x=mid(fig), fontweight="bold")
     fig.savefig(OUT / f"grid_{metric}.png", bbox_inches="tight"); plt.close(fig)
+    # All-block rows, their own shared scale.
+    fig = plt.figure(figsize=(19, 2.8))
+    gs = fig.add_gridspec(1, 4, width_ratios=[1, 1, 1, 0.04], wspace=0.3)
+    for i, ((st, lab), s) in enumerate(zip(sts, SER)):
+        a = fig.add_subplot(gs[0, i]); a.grid(False)
+        im = a.imshow(st, cmap="RdBu_r", norm=n2, aspect="auto"); ann(a, st, im)
+        a.set_xticks(range(J)); a.set_yticks(range(2), lab)
+        a.set_title(s[0], fontweight="bold", fontsize=10)
+        a.set_xlabel("measured at output of block")
+    fig.colorbar(im, cax=fig.add_subplot(gs[0, 3]))
+    fig.suptitle(title + " — all 12 blocks substituted", x=mid(fig), y=1.04, fontweight="bold")
+    fig.savefig(OUT / f"grid_{metric}_stack.png", bbox_inches="tight"); plt.close(fig)
 
 
 per_block(); grid("dce"); grid("dppl")

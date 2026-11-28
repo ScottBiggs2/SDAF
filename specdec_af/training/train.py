@@ -137,7 +137,8 @@ def find_resume_checkpoint(ckpt_dir: Path) -> Path | None:
     final = ckpt_dir / "final.pt"
     if final.exists():
         return final
-    steps = sorted(ckpt_dir.glob("step_*.pt"))
+    # numeric key: step_{:06d} names overflow to 7 digits past 999,999 and then sort wrong as strings
+    steps = sorted(ckpt_dir.glob("step_*.pt"), key=lambda p: int(p.stem.split("_")[1]))
     return steps[-1] if steps else None
 
 
