@@ -1,34 +1,37 @@
 # Dead-dim mask ablation (S2 VAE, DiT-B, 5k steps) — started 2026-11-28
 
-## DECISION (2026-11-28, Scott): dead-dim mask retired; `drop_dead: false` is the default
-Scott judged `drop_dead: false` clearly better. When he made this call, training job 12220597 had finished (32:51) and the two suite evals (12220598/9) were still queued, so the suite numbers below come after the decision. Per-dim standardization stays.
+## DECISION (2026-11-28, Scott): dead-dim mask and both head-KL terms REMOVED; one branch (`main`)
+This section supersedes an earlier same-day version (which only made `drop_dead: false` the default).
 
-What changed:
-| Where | Change |
-|---|---|
-| `specdec_af/ldm/dit.py` `LatentInterface.fit` | `drop_dead` default `True` → `False`; module and fit docstrings say why. Both the `llama1b` branch (main checkout) and `llama1b-integ` (`.claude/worktrees/integ`) |
-| `configs/scale2.yaml` | `drop_dead: true` → `false` (both trees) |
-| `configs/llama1b.yaml` (integ; `llama1b_d256/_d512_r3/_d1024` inherit it via `base:`) | `drop_dead: true` → `false` |
-| `configs/scale2_nomask.yaml` | comment only: now redundant, kept as provenance for this run |
-| `train_ldm.fit_latent_interface` | unchanged; it already treats a missing key as `False` |
-| Tests (`tests/test_scale2_ldm.py`) | unchanged; they pass `drop_dead=True` explicitly to test the mask path; 5/5 pass in both trees |
+**Why.**
+- *Dead-dim mask:* Scott judged `drop_dead: false` clearly better from the 5k A/B in-flight evals (training job 12220597 finished in 32:51; the suite evals 12220598/9 came later).
+- *Head-KL terms:* Scott: they "don't do anything".
+- Per-dim standardization stays; Scott discussed it and considers it correct.
 
-Synced by scp (md5-verified) to every cluster checkout:
-- Explorer `/home/biggs.s/sdaf-gpt2/SDAF` (rev8-ldm; the copy is now uncommitted local changes)
-- Explorer `/home/biggs.s/sdaf-llama`
-- AICR `/home/biggs_s_neu/SDAF`
+**What was removed** (on `main`; the trainers refuse the removed options):
+| Removed | Where | Behaviour now |
+|---|---|---|
+| Dead-dim mask (`latent_interface.drop_dead`, `dead_kl`) | `ldm/dit.py` `LatentInterface.fit(mu)` (standardization only, every dim); `ldm/train_ldm.py` `fit_latent_interface`, `check_removed_options` | `drop_dead: true` or any `dead_kl` → `ValueError`; `drop_dead: false` is accepted. The `keep` buffer stays so pre-11-28 checkpoints load and decode as trained. |
+| DiT decode-through-head KL (`HeadLoss`, `ldm.loss_weights.terminal_logit_kl`, `head_t_power`, `--terminal-logit-kl`, `head_kl` CSV column) | `ldm/train_ldm.py` | `terminal_logit_kl > 0` → `ValueError`; 0 accepted; `head_t_power` ignored. |
+| VAE terminal-readout KL (`losses.terminal_logit_kl`, `vae.loss_weights.terminal_logit_kl`, `--terminal-logit-kl`, `train/logit_kl`, `val_logit_kl`) | `training/losses.py`, `training/train.py` | `resolve_loss_weights` raises on > 0 and drops a 0. |
 
-Before the edit, every cluster copy was md5-identical to its local source, so nothing that existed only on a cluster was overwritten.
+Also updated:
+- configs `scale2.yaml` and `llama1b.yaml` (the `llama1b_d*` configs inherit via `base:`); `configs/scale2_nomask.yaml` deleted (its run's `training_summary.json` records the config);
+- launchers: `scripts/aicr/{_train_core.sh, submit_all.sh, train_dit.sbatch, devel_smoke.sbatch, e2e_cpu_smoke.sh, README.md}`, `scripts/slurm/{submit_train.sh, submit_train_ldm.sh}`;
+- tests.
 
-Queued jobs at the time:
-- Explorer `sw-d256/d512/d512_r3/d1024` (12177317–20, `sweep_devel.sbatch`): the DiT probe stage reads `configs/llama1b.yaml` when it starts and launches fresh runs (no `--resume`), so it will now fit without the mask.
-- AICR `vae-main` (1906989): VAE stage; the interface is not involved, but any later DiT stage will pick up the new config.
-- Explorer evals 12220598/9: the interface is loaded from each checkpoint, so they are unaffected.
+**Branches** (same day):
+- Everything was consolidated onto **`main`**: `llama1b-integ` + `llama1b` (with the WIP and notes from earlier sessions) + `rev8-ldm`'s e8/e9 commits.
+- `rev8-ldm` is kept as tag `archive/rev8-ldm`.
+- The merged agent/feature branches and worktrees were deleted.
+- Cluster checkouts follow `main`; see the sync log below.
 
 **Caveats for future sessions:**
-- `train_ldm` refuses to resume when `latent_interface` differs from the checkpoint's config. A run started with the mask (S2-ldm256-B, S2-ldm256-B-flow, or anything launched before 11-28 with `drop_dead: true`) can only be resumed with an explicit override back to `true`.
-- Existing checkpoints keep their saved `keep` buffer and still decode with the mask. Their `LatentLDM.sample` evals carry the dead-coordinate mismatch (ε vs t·ε).
-- Comparisons with S2 DiT concept results computed over the 1,784 live coordinates (`LiveCoords`) are not like for like with new runs, which have 3,072 coordinates.
+- **VAE comparisons now differ by the readout KL.** Every VAE trained before 11-28 used it at λ 0.1: S2-vae256, the AICR and Explorer `sweep_vae_v3_*` arms, and smoke VAEs. vae-main (AICR 1906989) and the Explorer `sw-d*` arms (12177317–20) start without it, so comparisons against older VAEs carry that difference.
+- **DiT comparisons have the same issue.** S2-ldm256-B trained with the head-KL (λ 0.1) and the dead-dim mask; S2-ldm256-B-flow with the mask only.
+- **Old runs can't be resumed.** Both trainers refuse a resume when `loss_weights` or `latent_interface` differs from the checkpoint's config, and the removed options can no longer be set, so pre-11-28 runs with λ > 0 or the mask cannot be resumed on `main`. Use `archive/rev8-ldm` if that is ever needed.
+- **Old masked checkpoints still sample with the mismatch.** They decode with their saved mask, and `LatentLDM.sample` still leaves their masked coordinates at ε (training saw t·ε). `concepts/velocity.py` `fix_dead` handles it for the concepts code.
+- **Coordinate counts differ.** S2 concept results were computed over 1,784 live coordinates (`LiveCoords`); new DiTs have every coordinate live.
 
 ## Question
 What does the latent interface's dead-dim mask (`drop_dead`, `LatentInterface` in `specdec_af/ldm/dit.py`) do to the DiT? Per-dim standardization stays as is (Scott: discussed and correct).

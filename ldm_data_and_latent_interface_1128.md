@@ -26,7 +26,7 @@ So the answer to "do we need an export to train the DiT?" is no.
 
 ## 3. The latent interface: dead-dim mask + per-dim standardization
 
-> **Update, 11-28 (later the same day):** the dead-dim mask has been **retired**; `drop_dead: false` is now the default in code and configs. See `dead_dim_ablation_1128.md`. The statement below that a dim at the floor "carries no information" is **wrong**: free bits removes the gradient below 0.1 nats, so those dims carry up to about 0.1 nats each at no cost to the VAE, and S2 had AU 256/256. Per-dim standardization stays (Scott confirmed it was intended).
+> **Update, 11-28 (later the same day):** the dead-dim mask has been **removed** from the code (setting `drop_dead: true` now raises), along with both head-KL terms. See `dead_dim_ablation_1128.md`. The statement below that a dim at the floor "carries no information" is **wrong**: free bits removes the gradient below 0.1 nats, so those dims carry up to about 0.1 nats each at no cost to the VAE, and S2 had AU 256/256. Per-dim standardization stays (Scott confirmed it was intended).
 
 Class `LatentInterface` (`specdec_af/ldm/dit.py:309-348`). It maps the VAE's raw latent z to the DiT's coordinates x and back. It holds three buffers per (block, dim): `mean`, `std`, `keep` (bool), saved inside the DiT checkpoint.
 
