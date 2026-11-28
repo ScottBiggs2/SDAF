@@ -301,7 +301,9 @@ def test_ddp_two_ranks_sync_and_geometry(ldm_latents, trained_run, tmp_path):
     assert (tmp_path / "run" / "milestones" / "step_00000002.pt").exists()  # ceil(0.5 × 4)
     assert (tmp_path / "run" / "manifest.json").exists()
     ck = load_ldm_checkpoint(tmp_path / "run" / "checkpoints" / "final.pt")
-    assert ck["raw"]["geometry"] == {"world": 2, "per_rank_batch": 4, "global_batch": 8}
+    geo = ck["raw"]["geometry"]   # the geometry also carries the elastic-resume fields (cursor semantics)
+    assert {k: geo[k] for k in ("world", "per_rank_batch", "global_batch")} == {"world": 2, "per_rank_batch": 4, "global_batch": 8}
+    assert geo["elastic"] is False and geo["chunk_offset"] == 0 and "steps_per_epoch" in geo
     with pytest.raises(ValueError, match="geometry"):   # world 1 vs the world-2 checkpoint
         train_ldm(_cfg(ldm_latents, trained_run, n_steps=8), trained_run["cache_dir"], tmp_path / "run",
                   device=torch.device("cpu"), resume_from="auto")

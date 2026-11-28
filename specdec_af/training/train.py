@@ -74,6 +74,8 @@ import os
 import random
 import time
 import uuid
+import contextlib
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -88,7 +90,8 @@ from specdec_af.models.chunk_norm import ChunkNorm
 from specdec_af.models.family import SPEC, assert_family
 from specdec_af.models.vae import TraceVAE
 from specdec_af.training.checkpoint import load_vae_checkpoint, save_vae_checkpoint
-from specdec_af.training.schedule import LR_SCHEDULES, make_scheduler
+from specdec_af.training.elastic import normalized_cursor, resolve_batches, resume_cursor
+from specdec_af.training.schedule import make_anytime, LR_SCHEDULES, make_scheduler
 from specdec_af.utils import dist as dist_utils
 from specdec_af.utils.ckpt_policy import (
     CheckpointPolicy, ResumeMismatchError, list_step_files, validate_resume, write_manifest,
@@ -463,6 +466,11 @@ class TrainConfig:
     abort_on_nan: bool = False             # raise (before the optimizer step) on a non-finite gradient norm
     require_wandb: bool = False            # logging.require_wandb: hard-fail at startup if W&B cannot log
     sync_every: int = 10                   # DDP: steps between rank-0 → all broadcasts of wall-clock decisions
+    global_batch: int | None = None        # elastic: items per optimizer step over ALL ranks (batch_size is then derived per rank)
+    micro_batch: int | None = None         # elastic: items per forward/backward (gradient accumulation unit; default per-rank batch)
+    wsd_decay_frac: float = 0.15           # lr_schedule="wsd": decay length as a fraction of n_steps (and of steps-so-far on a trigger)
+    wsd_min_decay_steps: int = 1000        # lr_schedule="wsd": minimum decay length when triggered early
+    decay_at_step: int | None = None       # lr_schedule="wsd": start the decay at this step (else: file <run_dir>/DECAY_NOW or the nominal end)
 
 
 def _parse_kv(text: str) -> dict[str, float]:
@@ -628,6 +636,13 @@ def train(
     if world > 1 and not streaming:
         raise ValueError("DDP training needs data_source='stream' (rank-strided chunks)")
     say = (lambda *a, **k: print(*a, **k)) if is_main else (lambda *a, **k: None)  # noqa: E731
+    # Elastic batch plan: with cfg.global_batch the per-rank batch is global / world and the step accumulates
+    # per_rank / micro_batch micro-batches; without it cfg.batch_size is per rank exactly as before.
+    plan = resolve_batches(batch_size=cfg.batch_size, world=world, global_batch=cfg.global_batch,
+                           micro_batch=cfg.micro_batch)
+    cfg = dataclasses.replace(cfg, batch_size=plan.per_rank)
+    say(f"batch plan: global={plan.global_batch}  world={world}  per-rank={plan.per_rank}  micro={plan.micro}  "
+        f"accumulate x{plan.n_micro}  elastic={plan.elastic}", flush=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = output_dir / "checkpoints"
     ckpt_dir.mkdir(exist_ok=True)
@@ -715,8 +730,16 @@ def train(
     say(f"total steps: {total_steps}  ({cfg.n_epochs} epochs × {steps_per_epoch} steps; "
         f"override={cfg.n_steps_override})  beta_anneal_steps={anneal_steps}", flush=True)
     # Linear warmup, then constant or cosine decay (scale-2) over the step budget.
-    scheduler = make_scheduler(opt, warmup=cfg.lr_warmup_steps, total=total_steps, schedule=cfg.lr_schedule,
-                               min_ratio=cfg.lr_min_ratio)
+    wsd = None
+    if cfg.lr_schedule == "wsd":
+        scheduler, wsd = make_anytime(opt, warmup=cfg.lr_warmup_steps, total=total_steps, min_ratio=cfg.lr_min_ratio,
+                                      decay_frac=cfg.wsd_decay_frac, min_decay_steps=cfg.wsd_min_decay_steps)
+        say(f"lr schedule: warmup-stable-decay, decay starts at step {wsd.decay_start} "
+            f"(length {wsd.decay_steps}) unless triggered earlier (file {output_dir / 'DECAY_NOW'} or decay_at_step)", flush=True)
+    else:
+        scheduler = make_scheduler(opt, warmup=cfg.lr_warmup_steps, total=total_steps, schedule=cfg.lr_schedule,
+                                   min_ratio=cfg.lr_min_ratio)
+    nominal_total_steps = total_steps   # the checkpoint policy's milestone fractions are keyed to the nominal budget
 
     # Checkpoint policy (opt-in): rotating resume checkpoints, weights-only milestones, manifest.
     policy = None
@@ -728,7 +751,11 @@ def train(
                                                                                     0.6, 0.7, 0.8, 0.9, 1.0))))
     geometry = {"world": world, "family": SPEC.name, "per_rank_batch": cfg.batch_size, "d_chunk": D_CHUNK,
                 "n_pos": producer.n_pos if streaming else None,
-                "seqs_per_chunk": producer.plan.seqs_per_chunk if streaming else None}
+                "seqs_per_chunk": producer.plan.seqs_per_chunk if streaming else None,
+                "global_batch": plan.global_batch if plan.elastic else None,
+                "micro_batch": plan.micro if plan.elastic else None,
+                "steps_per_epoch": steps_per_epoch, "chunks_per_epoch_per_rank": 1, "chunk_offset": 0}
+    chunk_offset = 0
 
     # State (fresh or resumed). ``step`` counts completed (global) optimizer steps.
     step = 0
@@ -749,7 +776,8 @@ def train(
         ck_lw = loaded["training_config"].get("loss_weights")
         if ck_lw != cfg.loss_weights:
             raise ValueError(f"resume loss_weights mismatch: ckpt={ck_lw} cfg={cfg.loss_weights}")
-        validate_resume(ts.get("geometry"), geometry)
+        elastic_keys = ("n_pos", "seqs_per_chunk", "family", "global_batch", "micro_batch")
+        validate_resume(ts.get("geometry"), geometry, **({"keys": elastic_keys} if plan.elastic else {}))
         if loaded["vae"].arch != vae.arch or loaded["vae"].d_latent != vae.d_latent:
             raise ValueError(f"resume architecture mismatch: ckpt={loaded['vae'].arch} cfg={vae.arch}")
         vae.load_state_dict(loaded["vae"].state_dict())
@@ -757,21 +785,38 @@ def train(
         if scheduler is not None and ts.get("scheduler") is not None:
             scheduler.load_state_dict(ts["scheduler"])
         step = loaded["step"]
-        epoch = int(ts["epoch"])
-        batch_in_epoch = int(ts["batch_in_epoch"])
+        cur = resume_cursor(ts.get("geometry"), saved_epoch=int(ts["epoch"]), saved_batch_in_epoch=int(ts["batch_in_epoch"]),
+                            cur_world=world, cur_per_rank=cfg.batch_size, cur_steps_per_epoch=steps_per_epoch)
+        epoch, batch_in_epoch, chunk_offset = cur["epoch"], cur["batch_in_epoch"], cur["chunk_offset"]
+        if not cur["exact"]:
+            sg = ts.get("geometry") or {}
+            say(f"ELASTIC resume: checkpoint world={sg.get('world')} per-rank={sg.get('per_rank_batch')} -> world={world} "
+                f"per-rank={cfg.batch_size}; data stream continues at global chunk {chunk_offset} (none repeated or skipped)",
+                flush=True)
+        geometry["chunk_offset"] = chunk_offset
+        if wsd is not None and ts.get("wsd") is not None:
+            wsd.load_state_dict(ts["wsd"])
+            total_steps = wsd.total
         val_history = list(ts.get("val_history", []))
         prior_wall = float(ts.get("wall_seconds", 0.0))
         _restore_rng(ts["rng"])
         say(f"resumed from {resume_path}: step={step} epoch={epoch} "
             f"batch_in_epoch={batch_in_epoch}", flush=True)
     vae.train()
+    if chunk_offset:
+        if not hasattr(train_ds, "chunk_offset") or isinstance(train_ds, _RankStride):
+            raise ValueError("elastic resume with a data offset needs the rank-aware StreamingTraceBatches")
+        train_ds.chunk_offset = chunk_offset
+    want_save = want_stop = False   # sticky wall-clock requests, acted on at the next round boundary
 
     def _train_state() -> dict:
+        ep_s, bi_s = normalized_cursor(epoch, batch_in_epoch, steps_per_epoch)   # a just-finished round counts as the next epoch
         return {
             "optimizer": opt.state_dict(),
             "scheduler": scheduler.state_dict() if scheduler is not None else None,
-            "epoch": epoch,
-            "batch_in_epoch": batch_in_epoch,
+            "wsd": wsd.state_dict() if wsd is not None else None,
+            "epoch": ep_s,
+            "batch_in_epoch": bi_s,
             "rng": _capture_rng(),
             "val_history": val_history,
             "wall_seconds": prior_wall + (time.time() - t0),
@@ -800,6 +845,19 @@ def train(
         for frac, path in policy.milestones_due(step):
             _save(path, weights_only=True)
             say(f"    [milestone {frac:g} @ step {step}] → {path}", flush=True)
+
+    def _decay_request(at_step: int):
+        """None = no request; else the decay length (0 = default). Source: cfg.decay_at_step, or file <run_dir>/DECAY_NOW
+        (optionally containing the decay length in steps). Evaluated on rank 0 and broadcast."""
+        if cfg.decay_at_step is not None and at_step >= cfg.decay_at_step:
+            return 0
+        f = output_dir / "DECAY_NOW"
+        if f.exists():
+            try:
+                return max(0, int(f.read_text().strip() or 0))
+            except ValueError:
+                return 0
+        return None
 
     class _NullCSV:
         def log(self, row): pass
@@ -861,29 +919,46 @@ def train(
         for batch in train_loader:
             idx = step  # 0-based index of this optimizer step (CSV "step" column)
 
-            chunk_raw = batch["chunk_raw"].to(device, non_blocking=cfg.pin_memory)
-            block_ids = batch["block_id"].to(device, non_blocking=cfg.pin_memory)
-
-            if noise_gen is not None:  # per-rank noise, a pure function of (seed, rank, step): resume-exact
-                noise_gen.manual_seed((cfg.seed * 1_000_003 + rank) * 1_000_000_007 + idx)
-            with autocast(cfg.precision, device):
-                chunk_norm_input = chunk_norm.forward_per_item(chunk_raw, block_ids)
-                out = model(chunk_norm_input, block_ids) if noise_gen is None else \
-                    model(chunk_norm_input, block_ids, generator=noise_gen)
-            out = {k: v.float() for k, v in out.items()}
-
-            recon_loss = chunk_recon_loss(out["recon"], chunk_raw, block_ids, chunk_norm, mode=cfg.mode,
-                                          weights=loss_w)
-            kl = kl_divergence(out["mu"], out["logvar"], free_bits=cfg.free_bits)
+            chunk_raw_full = batch["chunk_raw"].to(device, non_blocking=cfg.pin_memory)
+            block_ids_full = batch["block_id"].to(device, non_blocking=cfg.pin_memory)
             beta = beta_schedule(idx, cfg.beta_max, anneal_steps)
-            loss = recon_loss + beta * kl
-            logit_kl = None
-            if lam > 0:
-                logit_kl = terminal_logit_kl(out["recon"], chunk_raw, block_ids, chunk_norm, lm_head, mode=cfg.mode)
-                loss = loss + lam * logit_kl
-
             opt.zero_grad(set_to_none=True)
-            loss.backward()  # DDP: gradients are all-reduced here
+            acc_recon = acc_kl = acc_loss = acc_lkl = None
+            for mb in range(plan.n_micro):
+                if plan.n_micro > 1:
+                    sl = slice(mb * plan.micro, (mb + 1) * plan.micro)
+                    chunk_raw, block_ids = chunk_raw_full[sl], block_ids_full[sl]
+                else:
+                    chunk_raw, block_ids = chunk_raw_full, block_ids_full
+                if noise_gen is not None:  # per-rank noise, a pure function of (seed, rank, step[, micro]): resume-exact
+                    noise_gen.manual_seed((cfg.seed * 1_000_003 + rank) * 1_000_000_007 + idx * plan.n_micro + mb)
+                # DDP: all-reduce only on the last micro-batch (no_sync accumulates local grads)
+                sync_ctx = model.no_sync() if (world > 1 and mb < plan.n_micro - 1) else contextlib.nullcontext()
+                with sync_ctx:
+                    with autocast(cfg.precision, device):
+                        chunk_norm_input = chunk_norm.forward_per_item(chunk_raw, block_ids)
+                        out = model(chunk_norm_input, block_ids) if noise_gen is None else \
+                            model(chunk_norm_input, block_ids, generator=noise_gen)
+                    out = {k: v.float() for k, v in out.items()}
+
+                    recon_loss = chunk_recon_loss(out["recon"], chunk_raw, block_ids, chunk_norm, mode=cfg.mode,
+                                                  weights=loss_w)
+                    kl = kl_divergence(out["mu"], out["logvar"], free_bits=cfg.free_bits)
+                    loss = recon_loss + beta * kl
+                    logit_kl = None
+                    if lam > 0:
+                        logit_kl = terminal_logit_kl(out["recon"], chunk_raw, block_ids, chunk_norm, lm_head, mode=cfg.mode)
+                        loss = loss + lam * logit_kl
+                    (loss / plan.n_micro if plan.n_micro > 1 else loss).backward()  # DDP: gradients are all-reduced here
+                if plan.n_micro > 1:   # running means for logging
+                    acc_recon = recon_loss.detach() if acc_recon is None else acc_recon + recon_loss.detach()
+                    acc_kl = kl.detach() if acc_kl is None else acc_kl + kl.detach()
+                    acc_loss = loss.detach() if acc_loss is None else acc_loss + loss.detach()
+                    if logit_kl is not None:
+                        acc_lkl = logit_kl.detach() if acc_lkl is None else acc_lkl + logit_kl.detach()
+            if plan.n_micro > 1:
+                recon_loss, kl, loss = acc_recon / plan.n_micro, acc_kl / plan.n_micro, acc_loss / plan.n_micro
+                logit_kl = acc_lkl / plan.n_micro if acc_lkl is not None else None
             grad_norm = None
             if cfg.grad_clip_norm is not None and cfg.grad_clip_norm > 0:
                 grad_norm = torch.nn.utils.clip_grad_norm_(trainable, max_norm=cfg.grad_clip_norm)
@@ -998,19 +1073,29 @@ def train(
                 win_disturbed = True
                 _save_resume()
 
-            # Wall-clock decisions (resume-checkpoint cadence, wall budget) are rank 0's; broadcast so
-            # every rank leaves the loop on the same step.
+            # Wall-clock decisions (resume-checkpoint cadence, wall budget, decay trigger) are rank 0's; broadcast so
+            # every rank leaves the loop on the same step. Saves / stops are DEFERRED to the next round boundary (every
+            # rank has just finished its chunk-epoch), which is what makes a resume on a different world size exact.
             if world == 1 or step % cfg.sync_every == 0:
                 flags = None
                 if is_main:
                     now = time.time()
                     flags = {"save": policy is not None and policy.should_save_resume(step, now),
-                             "stop": cfg.max_wall_seconds is not None and now - t0 > cfg.max_wall_seconds}
+                             "stop": cfg.max_wall_seconds is not None and now - t0 > cfg.max_wall_seconds,
+                             "decay": _decay_request(step) if wsd is not None else None}
                 flags = dist_utils.broadcast_object(flags)
-                if flags["save"]:
+                if flags["decay"] is not None and wsd.trigger(step, int(flags["decay"]) or None):
+                    total_steps = wsd.total
+                    say(f"    [wsd] decay triggered at step {step}: linear to lr x{cfg.lr_min_ratio:g} over "
+                        f"{wsd.decay_steps} steps, run ends at step {total_steps}", flush=True)
+                want_save = want_save or bool(flags["save"])
+                want_stop = want_stop or bool(flags["stop"])
+            if (want_save or want_stop) and batch_in_epoch >= steps_per_epoch:   # round boundary
+                if want_save:
                     win_disturbed = True
                     _save_resume()
-                if flags["stop"]:
+                    want_save = False
+                if want_stop:
                     out_of_time = True
                     break
         else:
@@ -1178,6 +1263,16 @@ def main() -> int:
     p.add_argument("--lr-schedule", choices=LR_SCHEDULES, default=None,
                    help="scale-2: constant | cosine (default: training.lr_schedule, else constant)")
     p.add_argument("--lr-min-ratio", type=float, default=None)
+    p.add_argument("--global-batch", type=int, default=None,
+                   help="elastic: items per optimizer step over ALL ranks (per-rank batch = global / world; enables "
+                        "resuming on a different number of GPUs). Default: --batch-size is per rank.")
+    p.add_argument("--micro-batch", type=int, default=None,
+                   help="elastic: items per forward/backward (gradient accumulation unit; use the per-rank batch of the "
+                        "reference 8-GPU run, e.g. 1024)")
+    p.add_argument("--wsd-decay-frac", type=float, default=None, help="lr_schedule=wsd: decay length / n_steps (default 0.15)")
+    p.add_argument("--wsd-min-decay-steps", type=int, default=None)
+    p.add_argument("--decay-at-step", type=int, default=None,
+                   help="lr_schedule=wsd: start the decay at this step (default: touch <run_dir>/DECAY_NOW, or the nominal end)")
     p.add_argument("--cpu", action="store_true")
     args = p.parse_args()
 
@@ -1242,6 +1337,12 @@ def main() -> int:
                                           normalize=False if args.no_normalize_weights else None)
     tcfg.lr_schedule = args.lr_schedule or tr.get("lr_schedule", "constant")
     tcfg.lr_min_ratio = args.lr_min_ratio if args.lr_min_ratio is not None else float(tr.get("lr_min_ratio", 0.1))
+    tcfg.global_batch = args.global_batch if args.global_batch is not None else tr.get("global_batch")
+    tcfg.micro_batch = args.micro_batch if args.micro_batch is not None else tr.get("micro_batch")
+    tcfg.wsd_decay_frac = args.wsd_decay_frac if args.wsd_decay_frac is not None else float(tr.get("wsd_decay_frac", 0.15))
+    tcfg.wsd_min_decay_steps = (args.wsd_min_decay_steps if args.wsd_min_decay_steps is not None
+                                else int(tr.get("wsd_min_decay_steps", 1000)))
+    tcfg.decay_at_step = args.decay_at_step if args.decay_at_step is not None else tr.get("decay_at_step")
 
     rank, world, local = dist_utils.init_distributed()
     device = pick_device(force_cpu=args.cpu)

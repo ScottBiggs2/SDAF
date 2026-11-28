@@ -125,3 +125,25 @@ global max |x| = 296 (`mlp_proj_out`), no fp16 overflow. Decision: accept bf16 (
 Consequence for reporting: every "teacher ceiling" (VAE top-1 agreement, DiT floor, substitution recovery) is measured against
 the **bf16 teacher's** logits. The bf16 teacher agrees with an fp32 teacher on only ~97.4% of top-1 predictions, so treat that
 ~2.6% as a noise floor on top-1 agreement when reading VAE/generator ceilings.
+
+## Elastic resume + anytime schedule (2026-11-28)
+
+Why: big fixed-size allocations wait days; small, short jobs get through (the GPT-2 chains on V100s). So a run must be able to
+continue on **whatever GPUs the next link gets** (1, 2, 4 or 8, on either cluster), and must be **stoppable at any time on an
+annealed model**.
+
+* **Elastic**: set `GLOBAL_BATCH` (items per optimizer step over all ranks; VAE reference 8192) and `MICRO_BATCH` (items per
+  forward/backward; VAE reference 1024 = what one rank sees in the 8-GPU run). Per-rank batch = `GLOBAL_BATCH / NPROC`; the step
+  accumulates `per_rank / MICRO_BATCH` micro-batches (`no_sync` on all but the last), so 1/2/4/8 GPUs take the same optimizer step
+  up to float order. `NPROC` defaults to the GPUs Slurm gave the job (`SLURM_GPUS_ON_NODE`). DiT: global 4096, micro 512.
+* **Cursor**: resume checkpoints (periodic and wall-stop) are written only at *round boundaries* (every rank has finished its
+  chunk-epoch; at 8 GPUs a round is 64 steps, at 1 GPU 8 steps). A checkpoint therefore records an exact *global chunk frontier*; a
+  resume on a different world size continues at that frontier (`chunk_offset` in the checkpoint geometry): no chunk repeated or
+  skipped. Same world size still resumes exactly, mid-epoch included. Elastic needs `data_source=stream`.
+* **Anytime**: `LR_SCHEDULE=wsd` = warmup, constant LR, then a linear decay to `lr_min_ratio`. By default the decay is the last
+  `WSD_DECAY_FRAC` (0.15) of `N_STEPS` (a normal WSD run). To stop early on an annealed model: `bash scripts/aicr/decay_now.sh
+  <vae|dit> <run> [decay_steps]` (touches `<run_dir>/DECAY_NOW`; polled every `sync_every` steps) or `DECAY_AT_STEP=<step>`. The
+  decay then lasts `max(WSD_MIN_DECAY_STEPS, 0.15 x steps_so_far)` (capped at the nominal end), the run ends there and writes
+  `final.pt`. Milestone fractions stay keyed to the nominal `N_STEPS`.
+* Chain on small allocations: `NPROC` unset, `GLOBAL_BATCH`/`MICRO_BATCH` set, `MAX_WALL_MINUTES` ~ 10 min below the link's `--time`,
+  successor via `chain*.sh` (afterany). Tests: `tests/test_elastic.py`, `tests/test_elastic_ldm.py`.

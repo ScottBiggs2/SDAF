@@ -6,6 +6,8 @@
 # Required env:  STAGE=vae|dit   RUN_NAME
 # Common env (all optional; unset => the config / trainer default, flag omitted):
 #   CONFIG (configs/llama1b.yaml)  NPROC (8)  RESUME (auto)  MAX_WALL_MINUTES (1400)
+#   GLOBAL_BATCH MICRO_BATCH (elastic: resume on any number of GPUs, see below)  LR_SCHEDULE (constant|cosine|wsd)
+#   WSD_DECAY_FRAC WSD_MIN_DECAY_STEPS DECAY_AT_STEP (anytime schedule)
 #   N_STEPS BATCH_SIZE LR SEED LOG_EVERY VAL_EVERY_STEPS CHECKPOINT_EVERY_STEPS NUM_WORKERS
 #   WANDB_PROJECT (specdec-af-llama1b) WANDB_ENTITY WANDB_RUN_GROUP WANDB_TAGS
 #   EXTRA_TRAIN_ARGS   free-form extra CLI args appended verbatim (e.g. "--n-pos 64")
@@ -19,7 +21,7 @@ set -euo pipefail
 STAGE="${STAGE:?set STAGE=vae|dit}"
 RUN_NAME="${RUN_NAME:?set RUN_NAME}"
 CONFIG="${CONFIG:-configs/llama1b.yaml}"
-NPROC="${NPROC:-8}"
+NPROC="${NPROC:-${SLURM_GPUS_ON_NODE:-8}}"   # = the GPUs Slurm gave this link (elastic: any of 1,2,4,8 works with GLOBAL_BATCH set)
 RESUME="${RESUME:-auto}"
 MAX_WALL_MINUTES="${MAX_WALL_MINUTES:-1400}"
 SDAF_REPO="${SDAF_REPO:-$HOME/SDAF}"
@@ -54,6 +56,7 @@ if [[ "$STAGE" == "vae" ]]; then
   add --lr-warmup-steps "${LR_WARMUP_STEPS:-}"
   add --num-workers "${NUM_WORKERS:-4}"
   add --val-every-steps "${VAL_EVERY_STEPS:-25000}"
+  add --lr-schedule "${LR_SCHEDULE:-}"
 elif [[ "$STAGE" == "dit" ]]; then
   MODULE="specdec_af.ldm.train_ldm"
   : "${DIT_SIZE:?set DIT_SIZE=B|L}"
@@ -79,6 +82,11 @@ elif [[ "$STAGE" == "dit" ]]; then
 else
   echo "FATAL: STAGE must be vae|dit (got $STAGE)" >&2; exit 2
 fi
+add --global-batch "${GLOBAL_BATCH:-}"      # ELASTIC: items per optimizer step over all ranks (per-rank = GLOBAL_BATCH / NPROC);
+add --micro-batch "${MICRO_BATCH:-}"        #   MICRO_BATCH = items per forward/backward (accumulation unit)
+add --wsd-decay-frac "${WSD_DECAY_FRAC:-}"  # LR_SCHEDULE=wsd: decay length / N_STEPS (default 0.15)
+add --wsd-min-decay-steps "${WSD_MIN_DECAY_STEPS:-}"
+add --decay-at-step "${DECAY_AT_STEP:-}"    # or `touch <run_dir>/DECAY_NOW` (see scripts/aicr/decay_now.sh) to start the decay now
 add --n-steps "${N_STEPS:-}"
 add --batch-size "${BATCH_SIZE:-}"
 add --lr "${LR:-}"

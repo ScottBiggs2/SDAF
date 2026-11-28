@@ -57,7 +57,9 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import dataclasses
 import json
 import os
 import time
@@ -95,7 +97,8 @@ from specdec_af.ldm.prefix_block import (
     MDLMBlock0Encoder,
 )
 from specdec_af.models.family import SPEC
-from specdec_af.training.schedule import LR_SCHEDULES, lr_factor
+from specdec_af.training.elastic import normalized_cursor, resolve_batches, resume_cursor
+from specdec_af.training.schedule import LR_SCHEDULES, lr_factor, make_anytime
 from specdec_af.training.train import (
     CSVLogger,
     WandbLogger,
@@ -158,6 +161,11 @@ class LDMTrainConfig:
     objective: str = "flow"                # scale-2: "flow" (rectified flow) | "regress" (deterministic μ baseline)
     latent_interface: dict = field(default_factory=dict)  # scale-2: {standardize, drop_dead, dead_kl, fit_rows}
     loss_weights: dict = field(default_factory=dict)      # scale-2: {block: {11: 4}, terminal_logit_kl: λ, head_t_power}
+    global_batch: int | None = None        # elastic: positions per optimizer step over ALL ranks (batch_size is then derived per rank)
+    micro_batch: int | None = None         # elastic: positions per forward/backward (gradient-accumulation unit)
+    wsd_decay_frac: float = 0.15           # lr_schedule="wsd": decay length / n_steps (and / steps-so-far when triggered early)
+    wsd_min_decay_steps: int = 1000
+    decay_at_step: int | None = None       # lr_schedule="wsd": start the decay at this step (else file <run_dir>/DECAY_NOW or the nominal end)
     lr_schedule: str = "constant"          # scale-2: "constant" | "cosine" (to lr_min_ratio · lr at n_steps)
     lr_min_ratio: float = 0.1
     checkpoint: dict = field(default_factory=dict)  # {policy, keep_last, every_minutes, milestone_fracs} (see docstring)
@@ -518,7 +526,15 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
               resume_from: Path | str | None = None, gpt2=None) -> dict:
     rank, world = D.rank(), D.world_size()
     main = D.is_main()
-    gbs = cfg.batch_size * world                     # global batch (positions per optimizer step)
+    # Elastic batch plan (see training/elastic.py): with cfg.global_batch the per-rank batch is global / world and the step
+    # accumulates per_rank / micro_batch micro-batches; without it cfg.batch_size is per rank exactly as before.
+    plan = resolve_batches(batch_size=cfg.batch_size, world=world, global_batch=cfg.global_batch, micro_batch=cfg.micro_batch)
+    if plan.elastic and cfg.data_source != "stream":
+        raise ValueError("elastic resume (global_batch) needs data_source='stream' (chunk-frontier cursor)")
+    cfg = dataclasses.replace(cfg, batch_size=plan.per_rank)
+    gbs = plan.global_batch                          # global batch (positions per optimizer step)
+    _p(f"batch plan: global={gbs}  world={world}  per-rank={plan.per_rank}  micro={plan.micro}  "
+       f"accumulate x{plan.n_micro}  elastic={plan.elastic}", flush=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = output_dir / "checkpoints"
     ckpt_dir.mkdir(exist_ok=True)
@@ -565,14 +581,26 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
             groups.append({"params": enc_params, "lr": cfg.lr * float(cfg.encoder.get("lr_mult", 1.0))})
     opt = torch.optim.AdamW(groups, lr=cfg.lr, weight_decay=cfg.weight_decay)
     warm = max(1, cfg.lr_warmup_steps)
-    scheduler = torch.optim.lr_scheduler.LambdaLR(
-        opt, lr_lambda=lambda s: lr_factor(s, warmup=warm, total=cfg.n_steps, schedule=cfg.lr_schedule,
-                                           min_ratio=cfg.lr_min_ratio))
+    wsd = None
+    if cfg.lr_schedule == "wsd":
+        scheduler, wsd = make_anytime(opt, warmup=warm, total=cfg.n_steps, min_ratio=cfg.lr_min_ratio,
+                                      decay_frac=cfg.wsd_decay_frac, min_decay_steps=cfg.wsd_min_decay_steps)
+        _p(f"lr schedule: warmup-stable-decay, decay starts at step {wsd.decay_start} (length {wsd.decay_steps}) unless "
+           f"triggered earlier (file {output_dir / 'DECAY_NOW'} or decay_at_step)", flush=True)
+    else:
+        scheduler = torch.optim.lr_scheduler.LambdaLR(
+            opt, lr_lambda=lambda s: lr_factor(s, warmup=warm, total=cfg.n_steps, schedule=cfg.lr_schedule,
+                                               min_ratio=cfg.lr_min_ratio))
+    total_steps = cfg.n_steps          # live end of the run (moves earlier when a wsd decay is triggered)
 
     step, epoch, batch_in_epoch = 0, 0, 0
     val_history: list[dict] = []
     prior_wall = 0.0
-    geometry = {"world": world, "per_rank_batch": cfg.batch_size, "global_batch": gbs}
+    chunks_per_epoch = int((cfg.stream or {}).get("latent_chunks_per_buffer", 4)) if cfg.data_source == "stream" else 1
+    chunk_offset = 0
+    geometry = {"world": world, "per_rank_batch": cfg.batch_size, "global_batch": gbs,
+                "micro_batch": plan.micro if plan.elastic else None, "elastic": plan.elastic,
+                "steps_per_epoch": steps_per_epoch, "chunks_per_epoch_per_rank": chunks_per_epoch, "chunk_offset": 0}
     meta = {"vae_checkpoint": cfg.vae_checkpoint, "latents_dir": cfg.latents_dir, "cache_dir": str(cache_dir),
             "geometry": geometry}
     if resume_path is not None:
@@ -580,12 +608,17 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
         ts = ck["train_state"]
         if ts is None:
             raise ValueError(f"{resume_path} has no train_state; cannot resume from it")
-        for k in ("data_source", "z_source", "train_half", "max_train_rows", "batch_size", "seed", "objective",
-                  "latent_interface", "loss_weights", "lr_schedule"):
+        old = ck["raw"].get("geometry") or {"world": 1, "per_rank_batch": ck["config"].batch_size}
+        old_global = old.get("global_batch") or old["world"] * old["per_rank_batch"]
+        keys = ["data_source", "z_source", "train_half", "max_train_rows", "seed", "objective",
+                "latent_interface", "loss_weights", "lr_schedule"] + ([] if plan.elastic else ["batch_size"])
+        for k in keys:
             if getattr(ck["config"], k) != getattr(cfg, k):
                 raise ValueError(f"resume {k} mismatch: ckpt={getattr(ck['config'], k)} cfg={getattr(cfg, k)}")
-        old = ck["raw"].get("geometry") or {"world": 1, "per_rank_batch": ck["config"].batch_size}
-        if old["world"] != world or old["per_rank_batch"] != cfg.batch_size:   # the data cursor depends on it
+        if plan.elastic:
+            if old_global != gbs:
+                raise ValueError(f"resume global batch mismatch: ckpt={old_global}, now={gbs} (elastic resume keeps the global batch)")
+        elif old["world"] != world or old["per_rank_batch"] != cfg.batch_size:   # the data cursor depends on it
             raise ValueError(f"resume geometry mismatch: ckpt world={old['world']} per-rank batch="
                              f"{old['per_rank_batch']}, now world={world} per-rank batch={cfg.batch_size}")
         ldm.dit.load_state_dict(ck["ldm"].dit.state_dict())
@@ -595,13 +628,24 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
         ema.load_state_dict(ck["ema"].state_dict())
         opt.load_state_dict(ts["optimizer"])
         scheduler.load_state_dict(ts["scheduler"])
-        step, epoch, batch_in_epoch = ck["step"], int(ts["epoch"]), int(ts["batch_in_epoch"])
+        step = ck["step"]
+        cur = resume_cursor(ck["raw"].get("geometry"), saved_epoch=int(ts["epoch"]), saved_batch_in_epoch=int(ts["batch_in_epoch"]),
+                            cur_world=world, cur_per_rank=cfg.batch_size, cur_steps_per_epoch=steps_per_epoch,
+                            chunks_per_epoch_per_rank=chunks_per_epoch)
+        epoch, batch_in_epoch, chunk_offset = cur["epoch"], cur["batch_in_epoch"], cur["chunk_offset"]
+        if not cur["exact"]:
+            _p(f"ELASTIC resume: checkpoint world={old.get('world')} per-rank={old.get('per_rank_batch')} -> world={world} "
+               f"per-rank={cfg.batch_size}; data stream continues at global chunk {chunk_offset} (none repeated or skipped)", flush=True)
+        geometry["chunk_offset"] = chunk_offset
+        if wsd is not None and ts.get("wsd") is not None:
+            wsd.load_state_dict(ts["wsd"])
+            total_steps = wsd.total
         val_history = list(ts.get("val_history", []))
         prior_wall = float(ts.get("wall_seconds", 0.0))
         meta["vae_sha256"] = ck["raw"].get("vae_sha256")
         _restore_rng(ts["rng"])
         del ck
-        _p(f"resumed from {resume_path}: step={step} epoch={epoch} batch_in_epoch={batch_in_epoch}", flush=True)
+        _p(f"resumed from {resume_path}: step={step} epoch={epoch} batch_in_epoch={batch_in_epoch} chunk_offset={chunk_offset}", flush=True)
     else:
         meta["vae_sha256"] = file_sha256(cfg.vae_checkpoint)
         # Rank 0 fits the latent interface; the (small) buffers are broadcast so every rank standardizes identically.
@@ -646,8 +690,10 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
     win = {"dirty": False}   # a validation / checkpoint / in-flight eval ran inside the current throughput window
 
     def _train_state() -> dict:
-        return {"optimizer": opt.state_dict(), "scheduler": scheduler.state_dict(), "epoch": epoch,
-                "batch_in_epoch": batch_in_epoch, "rng": _capture_rng(), "val_history": val_history,
+        ep_s, bi_s = normalized_cursor(epoch, batch_in_epoch, steps_per_epoch)   # a just-finished round counts as the next epoch
+        return {"optimizer": opt.state_dict(), "scheduler": scheduler.state_dict(), "epoch": ep_s,
+                "wsd": wsd.state_dict() if wsd is not None else None,
+                "batch_in_epoch": bi_s, "rng": _capture_rng(), "val_history": val_history,
                 "wall_seconds": prior_wall + (time.time() - t0)}
 
     def _save(path: Path, *, resume: bool = True) -> None:
@@ -719,42 +765,82 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
         win["dirty"] = True
 
     fl = cfg.flow
+    if chunk_offset:
+        if not hasattr(train_src, "chunk_offset"):
+            raise ValueError("elastic resume with a data offset needs StreamingLatentBatches")
+        train_src.chunk_offset = chunk_offset
+    want_save = want_stop = False   # sticky wall-clock requests, acted on at the next round boundary
+
+    def _decay_request(at_step: int):
+        """None = no request; else the decay length (0 = default). Source: cfg.decay_at_step, or file <run_dir>/DECAY_NOW."""
+        if cfg.decay_at_step is not None and at_step >= cfg.decay_at_step:
+            return 0
+        f = output_dir / "DECAY_NOW"
+        if f.exists():
+            try:
+                return max(0, int(f.read_text().strip() or 0))
+            except ValueError:
+                return 0
+        return None
+
     out_of_time = False
-    resumed_complete = step >= cfg.n_steps
+    resumed_complete = step >= total_steps
     wall_every = 1 if world == 1 else 10     # ranks agree on the wall-budget stop every `wall_every` steps
     rank_key = (rank,) if rank else ()
     # throughput window (rank 0): clean windows (no val / save / in-flight inside) give the step-rate baseline
     t_win, i_win, n_win, rates, bad, last_alert = time.time(), step, 0, [], 0, 0.0
     seqs_per_pos = 1.0 / max(1, int((cfg.stream or {}).get("n_pos", 1)))
 
-    while step < cfg.n_steps and not out_of_time:
+    while step < total_steps and not out_of_time:
         train_src.set_epoch(epoch, skip_batches=batch_in_epoch)
         for raw in train_src:
             idx = step
             b = condition_batch(raw, sampler, z_source=cfg.z_source, seed=cfg.seed, epoch=epoch,
                                 batch_in_epoch=batch_in_epoch, rank=rank)
-            z0 = ldm.latents.encode(b["z0"])  # DiT coordinates (identity unless latent_interface is fitted)
+            z0_full = ldm.latents.encode(b["z0"])  # DiT coordinates (identity unless latent_interface is fitted)
             g = batch_generator(cfg.seed, _TAG_NOISE, idx, *rank_key)
-            t = logit_normal_t(z0.shape[0], z0.shape[1], generator=g, mean=fl.get("t_logit_mean", 0.0),
-                               std=fl.get("t_logit_std", 1.0), p_token_t=fl.get("p_token_t", 0.0)).to(device)
-            eps = torch.randn(z0.shape, generator=g).to(device)
-            head_kl = None
-            if cfg.objective == "regress":
-                with autocast(cfg.precision, device):
-                    v = model(torch.zeros_like(z0), torch.ones_like(t), b)
-                per = mse_per_sample(v.float(), z0, fw)
-            else:
-                z_t = interpolate(z0, eps, t)
-                with autocast(cfg.precision, device):
-                    v = model(z_t, t, b)
-                per = rf_loss(v.float(), z0, eps, fw)
-            loss = per.mean()
-            if head is not None:
-                head_kl = head(ldm, z_t, t, v, b["z0"])
-                loss = loss + lam * head_kl
-
+            t_full = logit_normal_t(z0_full.shape[0], z0_full.shape[1], generator=g, mean=fl.get("t_logit_mean", 0.0),
+                                    std=fl.get("t_logit_std", 1.0), p_token_t=fl.get("p_token_t", 0.0)).to(device)
+            eps_full = torch.randn(z0_full.shape, generator=g).to(device)
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            bsz = z0_full.shape[0]
+            pers, loss_acc, hk_acc = [], None, None
+            for mb in range(plan.n_micro):
+                if plan.n_micro > 1:
+                    sl = slice(mb * plan.micro, (mb + 1) * plan.micro)
+                    z0, t, eps = z0_full[sl], t_full[sl], eps_full[sl]
+                    bm = {k: (x[sl] if torch.is_tensor(x) and x.dim() >= 1 and x.shape[0] == bsz else x) for k, x in b.items()}
+                else:
+                    z0, t, eps, bm = z0_full, t_full, eps_full, b
+                # DDP: all-reduce only on the last micro-batch (no_sync accumulates local grads)
+                sync_ctx = model.no_sync() if (world > 1 and mb < plan.n_micro - 1) else contextlib.nullcontext()
+                with sync_ctx:
+                    head_kl = None
+                    if cfg.objective == "regress":
+                        with autocast(cfg.precision, device):
+                            v = model(torch.zeros_like(z0), torch.ones_like(t), bm)
+                        per = mse_per_sample(v.float(), z0, fw)
+                    else:
+                        z_t = interpolate(z0, eps, t)
+                        with autocast(cfg.precision, device):
+                            v = model(z_t, t, bm)
+                        per = rf_loss(v.float(), z0, eps, fw)
+                    loss = per.mean()
+                    if head is not None:
+                        head_kl = head(ldm, z_t, t, v, bm["z0"])
+                        loss = loss + lam * head_kl
+                    (loss / plan.n_micro if plan.n_micro > 1 else loss).backward()
+                if plan.n_micro > 1:
+                    pers.append(per.detach())
+                    loss_acc = loss.detach() if loss_acc is None else loss_acc + loss.detach()
+            # logging views: the loss is the mean over micro-batches; per-sample / v / eps / t / b are the last micro-batch's
+            # (per_sample_full only for the regime breakdown)
+            if plan.n_micro > 1:
+                loss = loss_acc / plan.n_micro
+                per = torch.cat(pers)
+                b_log = b
+            else:
+                b_log = b
             gn = (torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip_norm)
                   if cfg.grad_clip_norm else None)
             opt.step()
@@ -763,7 +849,7 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
             step += 1
             batch_in_epoch += 1
 
-            if idx % cfg.log_every == 0 or step == cfg.n_steps:
+            if idx % cfg.log_every == 0 or step == total_steps:
                 loss_g = float(D.all_reduce_mean(loss.detach()))   # mean over ranks (a collective: same idx everywhere)
                 if not np.isfinite(loss_g):
                     _alert(wb, "NaN loss", f"{output_dir.name}: loss={loss_g} at step {idx}")
@@ -789,7 +875,7 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
                     if n_win > 0 and idx > 0:
                         st = (now - t_win) / n_win                      # seconds per step over the window
                         extra.update({"train/step_time_s": st, "train/positions_per_s": gbs / st,
-                                      "train/eta_h": (cfg.n_steps - step) * st / 3600})
+                                      "train/eta_h": (total_steps - step) * st / 3600})
                         if not win["dirty"] and len(rates) < 12:        # first clean windows → baseline
                             rates.append(gbs / st)
                         elif not win["dirty"]:
@@ -809,24 +895,36 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
 
             if cfg.val_every_steps > 0 and step % cfg.val_every_steps == 0:
                 _validate()
-            if inflight is not None and (step % cfg.inflight_every_steps == 0 or step == cfg.n_steps):
+            if inflight is not None and (step % cfg.inflight_every_steps == 0 or step == total_steps):
                 _inflight()
-            if step >= cfg.n_steps:
+            if step >= total_steps:
                 break
             if policy is not None:
                 if main:
                     for _frac, mp in policy.milestones_due(step):
                         _save(mp, resume=False)
                     if policy.should_save_resume(step, time.time()):
-                        _save(policy.resume_path(step))
-                        policy.mark_saved(step, time.time())
-                        policy.rotate()
+                        want_save = True          # written at the next round boundary (elastic-resume safe)
             elif cfg.checkpoint_every_steps > 0 and step % cfg.checkpoint_every_steps == 0:
                 _save(ckpt_dir / f"step_{step:06d}.pt")
-            if cfg.max_wall_seconds is not None and step % wall_every == 0 and _any_rank(
-                    time.time() - t0 > cfg.max_wall_seconds, device):
-                out_of_time = True
-                break
+            if step % wall_every == 0:
+                if wsd is not None:   # rank 0 reads the trigger file; every rank gets the same answer
+                    req = D.broadcast_object(_decay_request(step) if main else None)
+                    if req is not None and wsd.trigger(step, int(req) or None):
+                        total_steps = wsd.total
+                        _p(f"    [wsd] decay triggered at step {step}: linear to lr x{cfg.lr_min_ratio:g} over "
+                           f"{wsd.decay_steps} steps, run ends at step {total_steps}", flush=True)
+                if cfg.max_wall_seconds is not None and _any_rank(time.time() - t0 > cfg.max_wall_seconds, device):
+                    want_stop = True
+            if (want_save or want_stop) and batch_in_epoch >= steps_per_epoch:   # round boundary
+                if want_save and main and policy is not None:
+                    _save(policy.resume_path(step))
+                    policy.mark_saved(step, time.time())
+                    policy.rotate()
+                want_save = False
+                if want_stop:
+                    out_of_time = True
+                    break
         else:
             epoch += 1
             batch_in_epoch = 0
@@ -839,16 +937,16 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
         csv_logger.close()
     if producer is not None:
         producer.close()
-    complete = step >= cfg.n_steps
+    complete = step >= total_steps
     final_path = None
     if out_of_time and not complete:
         _save(policy.resume_path(step) if policy is not None else ckpt_dir / f"step_{step:06d}.pt")
         if policy is not None and main:
             policy.rotate()
-        _p(f"\nWALL BUDGET HIT at step {step}/{cfg.n_steps}; resume with --resume auto", flush=True)
+        _p(f"\nWALL BUDGET HIT at step {step}/{total_steps}; resume with --resume auto", flush=True)
         final_val = None
     elif resumed_complete:
-        _p(f"\nresumed checkpoint already at step {step} >= {cfg.n_steps}; nothing to do", flush=True)
+        _p(f"\nresumed checkpoint already at step {step} >= {total_steps}; nothing to do", flush=True)
         final_val = val_history[-1] if val_history else None
     else:
         if not (val_history and val_history[-1]["step"] == step):
@@ -858,7 +956,7 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
         _save(final_path)
     D.barrier()
 
-    summary = {"complete": complete, "n_steps_completed": step, "n_steps_total": cfg.n_steps,
+    summary = {"complete": complete, "n_steps_completed": step, "n_steps_total": total_steps,
                "n_params_dit": n_params, "n_params_encoder_trainable": n_enc, "world": world,
                "global_batch": gbs, "wall_seconds": prior_wall + (time.time() - t0),
                "resumed_from": str(resume_path) if resume_path else None, "final_val": final_val,
@@ -876,7 +974,7 @@ def train_ldm(cfg: LDMTrainConfig, cache_dir: Path, output_dir: Path, *, device:
                            terminal_logit_kl=lam, wall_seconds=summary["wall_seconds"])
     wb.summary({"complete": complete, "n_steps_completed": step})
     wb.finish()
-    _p(f"\nDONE  step={step}/{cfg.n_steps}  complete={complete}  wall={summary['wall_seconds']:.1f}s", flush=True)
+    _p(f"\nDONE  step={step}/{total_steps}  complete={complete}  wall={summary['wall_seconds']:.1f}s", flush=True)
     return summary
 
 
@@ -918,6 +1016,13 @@ def main() -> int:
                    help="scale-2: rectified flow, or the deterministic μ-regression baseline (default: ldm.objective)")
     p.add_argument("--lr-schedule", choices=LR_SCHEDULES, default=None,
                    help="scale-2: constant | cosine (default: ldm.training.lr_schedule)")
+    p.add_argument("--global-batch", type=int, default=None,
+                   help="elastic: positions per optimizer step over ALL ranks (per-rank = global / world; resume on a different GPU count)")
+    p.add_argument("--micro-batch", type=int, default=None, help="elastic: positions per forward/backward (accumulation unit)")
+    p.add_argument("--wsd-decay-frac", type=float, default=None)
+    p.add_argument("--wsd-min-decay-steps", type=int, default=None)
+    p.add_argument("--decay-at-step", type=int, default=None,
+                   help="lr_schedule=wsd: start the decay at this step (default: touch <run_dir>/DECAY_NOW, or the nominal end)")
     p.add_argument("--dit-size", choices=sorted(DIT_SIZES), default=None,
                    help="scale-2: DiT preset (S = rev-8 default, B = 768-d / 12 heads, L = 24 layers / 1024-d / 16 heads); overrides ldm.dit dims")
     p.add_argument("--terminal-logit-kl", type=float, default=None,
@@ -937,6 +1042,8 @@ def main() -> int:
         wandb_project=None if not wandb_project or str(wandb_project).lower() == "none" else wandb_project,
         wandb_entity=args.wandb_entity or raw.get("logging", {}).get("wandb_entity"), precision=args.precision,
         inflight_every_steps=args.inflight_every_steps, objective=args.objective, lr_schedule=args.lr_schedule,
+        global_batch=args.global_batch, micro_batch=args.micro_batch, wsd_decay_frac=args.wsd_decay_frac,
+        wsd_min_decay_steps=args.wsd_min_decay_steps, decay_at_step=args.decay_at_step,
     )
     if args.dit_size:
         cfg.dit = {**cfg.dit, **DIT_SIZES[args.dit_size]}

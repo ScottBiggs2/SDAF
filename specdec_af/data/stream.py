@@ -380,9 +380,10 @@ class StreamingTraceBatches(_Buffered):
                              f"not divisible by per-rank batch_size {self.batch_size}")
         self.batches_per_epoch = self.n_items // self.batch_size
         self.shards_loaded = ["<stream>"]
+        self.chunk_offset = 0   # elastic resume: global chunk where this segment's epoch 0 starts (set before iterating)
 
     def _build(self, e: int) -> dict:
-        c = e * self.world + self.rank  # global chunk of this rank's epoch e
+        c = self.chunk_offset + e * self.world + self.rank  # global chunk of this rank's epoch e
         ch = self.producer.make_chunk(c)
         dev = ch["traces"].device
         perm = np.random.default_rng([self.seed, _TAG_TRACE_SHUFFLE, c]).permutation(self.n_items)
@@ -426,12 +427,13 @@ class StreamingLatentBatches(_Buffered):
         if self.n_items % self.batch_size:
             raise ValueError(f"positions per buffer {self.n_items} not divisible by batch_size {self.batch_size}")
         self.batches_per_epoch = self.n_items // self.batch_size
+        self.chunk_offset = 0   # elastic resume: global chunk where this segment's buffer 0 starts
 
     @torch.no_grad()
     def _build(self, b: int) -> dict:
         mus, lvs, toks, pos, sid = [], [], [], [], []
         for j in range(b * self.chunks_per_buffer, (b + 1) * self.chunks_per_buffer):
-            ch = self.producer.make_chunk(j * self.world + self.rank)  # this rank's j-th global chunk
+            ch = self.producer.make_chunk(self.chunk_offset + j * self.world + self.rank)  # this rank's j-th global chunk
             tr = ch["traces"]
             for s in range(0, tr.shape[0], self.encode_positions):
                 mu, lv = self._encode(self.vae, self.chunk_norm, tr[s:s + self.encode_positions].float())
