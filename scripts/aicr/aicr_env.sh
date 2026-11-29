@@ -124,5 +124,10 @@ else
            "$XDG_CACHE_HOME" "$WANDB_CACHE_DIR" "$WANDB_CONFIG_DIR"
   cd "$SDAF_REPO" || { echo "FATAL: repo not found: $SDAF_REPO" >&2; return 1 2>/dev/null || exit 1; }
   aicr_banner
+  # Never let a Llama job run GPT-2 code / family (or the reverse): Explorer's shared conda env has an editable specdec_af install
+  # pointing at the GPT-2 repo; the right code is selected only by PYTHONPATH above. Fail loudly instead of silently mixing.
+  if [[ "${SDAF_SKIP_FAMILY_GUARD:-0}" != "1" ]]; then
+    python "$SDAF_REPO/scripts/aicr/assert_llama_env.py" || { echo "FATAL: aicr_env: Llama/GPT-2 guard failed" >&2; return 1 2>/dev/null || exit 1; }
+  fi
   python -c "import torch;print('torch',torch.__version__,'cuda',torch.version.cuda,'gpus',torch.cuda.device_count(),'sm',[torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count())])" 2>&1 || true
 fi
