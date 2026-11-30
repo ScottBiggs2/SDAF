@@ -33,7 +33,7 @@
 #SBATCH --mem=96G
 #SBATCH --time=08:00:00
 #SBATCH --output=/scratch/%u/specdec_af_llama_full/logs/%x-%j.out
-#SBATCH --error=/scratch/%u/specdec_af_llama/logs/%x-%j.err
+#SBATCH --error=/scratch/%u/specdec_af_llama_full/logs/%x-%j.err
 #SBATCH --no-requeue
 set -euo pipefail
 LINK_T0=$(date +%s)
