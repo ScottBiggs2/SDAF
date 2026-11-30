@@ -115,7 +115,7 @@ if (( CHAIN_LEFT > 1 )); then
     # slurmctld sometimes answers "Unexpected message received": retry; a failed submit never stops training
     # (the run is resumable by hand: resubmit chain.sh with the same RUN_NAME).
     for attempt in 1 2 3 4 5 6; do
-      if NEXT=$(CHAIN_LEFT=$((CHAIN_LEFT - 1)) sbatch "${SB_ARGS[@]}" "$SDAF_REPO/scripts/aicr/chain.sh" 2>&1); then break; fi
+      if NEXT=$(CHAIN_LEFT=$((CHAIN_LEFT - 1)) sbatch "${SB_ARGS[@]}" "$SDAF_REPO/scripts/aicr/chain_small.sh" 2>&1); then break; fi
       echo "chain: successor submit attempt $attempt failed: $NEXT"; NEXT=""; sleep 30
     done
   fi

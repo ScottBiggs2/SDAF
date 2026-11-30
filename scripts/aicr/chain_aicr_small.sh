@@ -83,28 +83,71 @@ if [[ -f "$SDAF_OUT/STOP_CHAIN" || -f "$RUN_DIR/STOP_CHAIN" ]]; then
   echo "chain: STOP_CHAIN present; exiting without training"; exit 0
 fi
 
-SB_ARGS=(--parsable --export=ALL -J "$JNAME" --dependency="afterany:$JOB")
-[[ -n "${AICR_PARTITION:-}" ]] && SB_ARGS+=(-p "$AICR_PARTITION")
-[[ -n "${AICR_QOS:-}" ]] && SB_ARGS+=(--qos "$AICR_QOS")
-# successors repeat the exact allocation shape of this link (partition / GPUs / time), e.g. "-p gpu --gres=gpu:a100:1 --time=08:00:00"
-# shellcheck disable=SC2206
-[[ -n "${CHAIN_SBATCH_ARGS:-}" ]] && SB_ARGS+=(${CHAIN_SBATCH_ARGS})
-
-NEXT=""
-if (( CHAIN_LEFT > 1 )); then
-  if [[ "${DRY_RUN:-0}" == "1" ]]; then
-    echo "[dry] CHAIN_LEFT=$((CHAIN_LEFT - 1)) sbatch ${SB_ARGS[*]} $SDAF_REPO/scripts/aicr/chain_aicr_small.sh"
-  else
-    # slurmctld sometimes answers "Unexpected message received": retry; a failed submit never stops training
-    # (the run is resumable by hand: resubmit chain.sh with the same RUN_NAME).
-    for attempt in 1 2 3 4 5 6; do
-      if NEXT=$(CHAIN_LEFT=$((CHAIN_LEFT - 1)) sbatch "${SB_ARGS[@]}" "$SDAF_REPO/scripts/aicr/chain.sh" 2>&1); then break; fi
-      echo "chain: successor submit attempt $attempt failed: $NEXT"; NEXT=""; sleep 30
-    done
+# Multi-shape seeds: several copies of the NEXT link (different GPU types / partitions / lengths) are queued for the same run; the first
+# to start takes the lock, cancels its siblings (ids in $SDAF_OUT/launch/<run>.seeds) and runs. A duplicate that starts while another link
+# is active exits at once (before queueing anything), so one run never has two live chains or two trainers.
+LOCK="$RUN_DIR/ACTIVE_LINK"; SEEDS="$SDAF_OUT/launch/$RUN_NAME.seeds"
+if [[ "${DRY_RUN:-0}" != "1" ]]; then
+  mkdir -p "$RUN_DIR" "$(dirname "$SEEDS")"
+  if [[ -f "$LOCK" && "$(cat "$LOCK")" != "$JOB" ]] && squeue -h -j "$(cat "$LOCK")" -t R,CG 2>/dev/null | grep -q .; then
+    echo "chain: link $(cat "$LOCK") is active for $RUN_NAME; this duplicate exits"; exit 0
   fi
-  echo "chain: queued successor ${NEXT:-NONE} (CHAIN_LEFT=$((CHAIN_LEFT - 1)))"
+  echo "$JOB" > "$LOCK"; trap 'rm -f "$LOCK"' EXIT
+  if [[ -f "$SEEDS" ]]; then
+    for sib in $(cat "$SEEDS"); do [[ "$sib" != "$JOB" ]] && scancel "$sib" 2>/dev/null && echo "chain: cancelled sibling seed $sib"; done
+    mv "$SEEDS" "$SEEDS.used" 2>/dev/null || true
+  fi
+fi
+
+SB_BASE=(--parsable --export=ALL -J "$JNAME" --dependency="afterany:$JOB")
+[[ -n "${AICR_PARTITION:-}" ]] && SB_BASE+=(-p "$AICR_PARTITION")
+[[ -n "${AICR_QOS:-}" ]] && SB_BASE+=(--qos "$AICR_QOS")
+
+# Successors: one seed per entry of CHAIN_SHAPES ("partition|gres|cpus|mem|time", space-separated), e.g.
+#   "rtx-devel|gpu:2|28|200G|04:00:00 rtx-devel|gpu:1|14|100G|04:00:00 b200-devel|gpu:2|28|200G|04:00:00"
+# (legacy: CHAIN_SBATCH_ARGS = one shape). This script is its OWN successor (the allocation comes from the sbatch args below).
+SELF_SCRIPT="$SDAF_REPO/scripts/aicr/chain_aicr_small.sh"
+NEXT_IDS=()
+if (( CHAIN_LEFT > 1 )); then
+  # shellcheck disable=SC2206
+  shapes=(${CHAIN_SHAPES:-})
+  (( ${#shapes[@]} == 0 )) && shapes=("-")
+  for sh in "${shapes[@]}"; do
+    args=("${SB_BASE[@]}")
+    if [[ "$sh" == "-" ]]; then
+      # shellcheck disable=SC2206
+      args+=(${CHAIN_SBATCH_ARGS:-})
+    else
+      IFS='|' read -r sp sg sc sm st <<< "$sh"
+      args+=(-p "$sp" --gres="$sg" --cpus-per-task="$sc" --mem="$sm" --time="$st")
+    fi
+    if [[ "${DRY_RUN:-0}" == "1" ]]; then
+      echo "[dry] CHAIN_LEFT=$((CHAIN_LEFT - 1)) sbatch ${args[*]} $SELF_SCRIPT"
+    else
+      # slurmctld sometimes answers "Unexpected message received": retry; a failed submit never stops training
+      for attempt in 1 2 3 4 5 6; do
+        if id=$(CHAIN_LEFT=$((CHAIN_LEFT - 1)) sbatch "${args[@]}" "$SELF_SCRIPT" 2>&1); then NEXT_IDS+=("$id"); break; fi
+        echo "chain: successor submit ($sh) attempt $attempt failed: $id"; sleep 20
+      done
+    fi
+  done
+  if [[ "${DRY_RUN:-0}" != "1" && ${#NEXT_IDS[@]} -gt 0 ]]; then printf '%s\n' "${NEXT_IDS[@]}" > "$SEEDS"; fi
+  echo "chain: queued ${#NEXT_IDS[@]} successor seed(s): ${NEXT_IDS[*]:-NONE} (CHAIN_LEFT=$((CHAIN_LEFT - 1)))"
 else
   echo "chain: CHAIN_LEFT exhausted; no successor queued"
+fi
+NEXT="${NEXT_IDS[*]:-}"
+
+# This job's own time limit sets the trainer's wall budget (seeds of different shapes have different limits).
+if [[ "${FIXED_WALL:-0}" != "1" ]]; then
+  tl="$(squeue -h -j "$JOB" -o %l 2>/dev/null | head -1)"
+  if [[ -n "$tl" && "$tl" != "UNLIMITED" ]]; then
+    d=0; rest="$tl"; if [[ "$tl" == *-* ]]; then d="${tl%%-*}"; rest="${tl#*-}"; fi
+    IFS=: read -r t1 t2 t3 <<< "$rest"
+    if [[ -n "$t3" ]]; then mins=$(( 10#$d * 1440 + 10#$t1 * 60 + 10#$t2 )); elif [[ -n "$t2" ]]; then mins=$(( 10#$d * 1440 + 10#$t1 )); else mins=$(( 10#$d * 1440 + 10#$t1 )); fi
+    export MAX_WALL_MINUTES=$(( mins > 75 ? mins - 15 : mins * 80 / 100 ))
+    echo "chain: job time limit $tl -> trainer wall budget ${MAX_WALL_MINUTES} min"
+  fi
 fi
 
 # The trainer's wall budget counts from ITS start: take what the prologue used off this link's budget.
@@ -124,11 +167,11 @@ if [[ "${DRY_RUN:-0}" == "1" ]]; then exit "$RC"; fi
 
 if [[ -f "$FINAL" ]]; then
   echo "chain: final.pt written; run complete"
-  if [[ -n "$NEXT" ]] && scancel "$NEXT" 2>/dev/null; then echo "chain: cancelled pending successor $NEXT"; fi
+  if [[ -n "$NEXT" ]] && scancel $NEXT 2>/dev/null; then echo "chain: cancelled pending successor seed(s) $NEXT"; fi
   fire_on_done
 elif (( RC != 0 && ELAPSED < 600 )); then
   echo "chain: link failed after ${ELAPSED}s (< 10 min): treating as a config/environment error, writing STOP_CHAIN" >&2
   mkdir -p "$RUN_DIR" && date > "$RUN_DIR/STOP_CHAIN"
-  [[ -n "$NEXT" ]] && scancel "$NEXT" 2>/dev/null
+  [[ -n "$NEXT" ]] && scancel $NEXT 2>/dev/null
 fi
 exit "$RC"
