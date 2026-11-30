@@ -5,7 +5,7 @@
 #   bash scripts/aicr/decay_now.sh <vae|dit> <run_name> [decay_steps]
 set -euo pipefail
 STAGE="${1:?vae|dit}"; RUN="${2:?run name}"; N="${3:-}"
-source "${SDAF_REPO:-$HOME/SDAF}/scripts/aicr/aicr_env.sh" >/dev/null 2>&1 || true
+DRY_RUN=1 source "${SDAF_REPO:-$HOME/SDAF}/scripts/aicr/aicr_env.sh" >/dev/null 2>&1 || true   # path variables only: safe on a login node
 D="$(aicr_run_dir "$STAGE" "$RUN")"
 [[ -d "$D" ]] || { echo "no such run dir: $D" >&2; exit 2; }
 printf '%s\n' "$N" > "$D/DECAY_NOW"
