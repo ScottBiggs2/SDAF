@@ -140,7 +140,7 @@ NEXT="${NEXT_IDS[*]:-}"
 
 # This job's own time limit sets the trainer's wall budget (seeds of different shapes have different limits).
 if [[ "${FIXED_WALL:-0}" != "1" ]]; then
-  tl="$(squeue -h -j "$JOB" -o %l 2>/dev/null | head -1)"
+  tl="$(squeue -h -j "$JOB" -o %l 2>/dev/null | head -1)" || tl=""
   if [[ -n "$tl" && "$tl" != "UNLIMITED" ]]; then
     d=0; rest="$tl"; if [[ "$tl" == *-* ]]; then d="${tl%%-*}"; rest="${tl#*-}"; fi
     IFS=: read -r t1 t2 t3 <<< "$rest"
