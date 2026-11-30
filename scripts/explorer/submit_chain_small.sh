@@ -9,7 +9,7 @@
 set -euo pipefail
 export SDAF_ROOT="${SDAF_ROOT:-/scratch/biggs.s/specdec_af_llama_full}"
 source "$(dirname "$0")/common.sh"
-PART="${PART:-multigpu}"; GRES="${GRES:-gpu:h200:1}"; TIME="${TIME:-08:00:00}"; CPUS="${CPUS:-16}"; MEM="${MEM:-96G}"
+PART="${PART:-multigpu}"; GRES="${GRES:-gpu:h200:1}"; TIME="${TIME:-08:00:00}"; CPUS="${CPUS:-16}"; MEM="${MEM:-64G}"
 : "${STAGE:?STAGE=vae|dit}" "${RUN_NAME:?RUN_NAME}"
 h=${TIME%%:*}; m=${TIME#*:}; m=${m%%:*}
 export MAX_WALL_MINUTES="${MAX_WALL_MINUTES:-$(( 10#$h * 60 + 10#$m - 15 ))}"
@@ -20,7 +20,17 @@ else
   export GLOBAL_BATCH="${GLOBAL_BATCH:-4096}" MICRO_BATCH="${MICRO_BATCH:-512}"
 fi
 export LR_SCHEDULE="${LR_SCHEDULE:-wsd}"
-export CHAIN_SBATCH_ARGS="-p $PART --gres=$GRES --cpus-per-task=$CPUS --mem=$MEM --time=$TIME -A $ACCOUNT"
+# SHAPES: space-separated "GRES@PART@TIME" seeds for link 1 (all for the SAME run; first to start wins, siblings cancel themselves).
+# Default: an H200 and an A100 80G, both 8 h on multigpu (H200s are contended; A100s are what has been getting through).
+SHAPES="${SHAPES:-$GRES@$PART@$TIME gpu:a100:1@multigpu@$TIME}"
 unset NPROC   # = the GPUs of each link
 export PAR="${PAR:-12}"   # first-link data prologue (tokenization) parallelism; sized for CPUS=16
-sbatch --parsable -J "${JOB_NAME:-sm-$RUN_NAME}" $CHAIN_SBATCH_ARGS "$SDAF_REPO/scripts/aicr/chain_small.sh"
+mkdir -p "$SDAF_ROOT/outputs/launch"; ids=()
+for sh in $SHAPES; do
+  IFS=@ read -r g p t <<< "$sh"
+  export CHAIN_SBATCH_ARGS="-p $p --gres=$g --cpus-per-task=$CPUS --mem=$MEM --time=$t -A $ACCOUNT"
+  ids+=("$(sbatch --parsable -J "${JOB_NAME:-sm-$RUN_NAME}" $CHAIN_SBATCH_ARGS "$SDAF_REPO/scripts/aicr/chain_small.sh")")
+  echo "seed $sh -> job ${ids[-1]}" >&2
+done
+printf '%s\n' "${ids[@]}" > "$SDAF_ROOT/outputs/launch/$RUN_NAME.seeds"
+echo "${ids[*]}"

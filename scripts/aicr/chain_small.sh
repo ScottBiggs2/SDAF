@@ -84,6 +84,22 @@ if [[ -f "$SDAF_OUT/STOP_CHAIN" || -f "$RUN_DIR/STOP_CHAIN" ]]; then
   echo "chain: STOP_CHAIN present; exiting without training"; exit 0
 fi
 
+# Multi-shape seeds: several copies of link 1 (different GPU types / partitions) can be queued for the same run; the first to start
+# takes the lock, cancels its siblings (ids in $SDAF_OUT/launch/<run>.seeds) and runs. A duplicate that starts while another link is
+# active exits at once (before queueing a successor), so one run never has two live chains or two trainers.
+LOCK="$RUN_DIR/ACTIVE_LINK"; SEEDS="$SDAF_OUT/launch/$RUN_NAME.seeds"
+if [[ "${DRY_RUN:-0}" != "1" ]]; then
+  mkdir -p "$RUN_DIR"
+  if [[ -f "$LOCK" && "$(cat "$LOCK")" != "$JOB" ]] && squeue -h -j "$(cat "$LOCK")" -t R,CG 2>/dev/null | grep -q .; then
+    echo "chain: link $(cat "$LOCK") is active for $RUN_NAME; this duplicate exits"; exit 0
+  fi
+  echo "$JOB" > "$LOCK"; trap 'rm -f "$LOCK"' EXIT
+  if [[ -f "$SEEDS" ]]; then
+    for sib in $(cat "$SEEDS"); do [[ "$sib" != "$JOB" ]] && scancel "$sib" 2>/dev/null && echo "chain: cancelled sibling seed $sib"; done
+    mv "$SEEDS" "$SEEDS.used" 2>/dev/null || true
+  fi
+fi
+
 SB_ARGS=(--parsable --export=ALL -J "$JNAME" --dependency="afterany:$JOB")
 [[ -n "${AICR_PARTITION:-}" ]] && SB_ARGS+=(-p "$AICR_PARTITION")
 [[ -n "${AICR_QOS:-}" ]] && SB_ARGS+=(--qos "$AICR_QOS")
