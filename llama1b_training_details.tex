@@ -1,0 +1,159 @@
+% Llama-3.2-1B-Instruct trace VAE and DiT-B: training details (standalone; paste into Overleaf).
+% Numbers are read from the run records (training_summary.json, launch_effective.env, logs) of
+%   VAE  run vae_v3_rtx   (final checkpoint, step 519,317)
+%   DiT  run dit_B_plain  (paused at step 60,476 of a nominal 122,070; NOT decayed)
+% Status date: 2026-12-02.  DiT-L is still training; add its column when it finishes.
+\documentclass[10pt]{article}
+\usepackage[margin=0.9in]{geometry}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage[T1]{fontenc}
+\usepackage{textcomp}
+\usepackage{microtype}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf}
+
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+% section header row inside a table: never separated from the first row below it
+\newcommand{\sect}[1]{\midrule\multicolumn{2}{@{}l}{\textbf{#1}}\\*\midrule\noalign{\nobreak}}
+\newcommand{\sectfirst}[1]{\multicolumn{2}{@{}l}{\textbf{#1}}\\*\midrule\noalign{\nobreak}}
+
+\begin{document}
+
+\section*{Training details: Llama-3.2-1B-Instruct trace VAE and DiT-B}
+
+All models operate on activation \emph{traces} of the frozen \texttt{meta-llama/Llama-3.2-1B-Instruct}
+(16 decoder layers, $d_{\text{model}}=2048$, 32 attention heads with 8 key/value heads, MLP width 8192,
+vocabulary 128,256). Table~\ref{tab:data} describes the shared data pipeline, Table~\ref{tab:vae} the VAE
+and Table~\ref{tab:dit} the DiT-B. A per-model caveat list follows the tables.
+
+% ------------------------------------------------------------------ shared data
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\textwidth}>{\raggedright\arraybackslash}p{0.70\textwidth}@{}}
+\caption{Data and trace pipeline shared by the VAE and the DiT.}\label{tab:data}\\
+\toprule
+\textbf{Item} & \textbf{Value}\\
+\midrule
+\endfirsthead
+\toprule \textbf{Item} & \textbf{Value}\\ \midrule
+\endhead
+\bottomrule
+\endfoot
+\sectfirst{Corpus}
+Text sources & FineWeb-Edu (\code{sample/10BT}, 3,897,064,875 tokens) and OpenWebText (4,000,069,907 tokens); 7,897,134,782 tokens in total, 50/50 by source\\
+Tokenizer & Llama-3 tokenizer of the Instruct model; each document is prefixed with BOS (id 128000); no other special tokens\\
+Windows & length 256 = BOS $+$ 255 corpus tokens, stride 255; 30,969,156 windows (uint32 array, 31.6\,GB)\\
+Held-out validation & 0.5\% of \emph{documents}, selected by a salted blake2b hash of the text, so train and validation never share a document\\
+\sect{Teacher traces}
+Forward pass & frozen Llama-3.2-1B-Instruct in bf16 (agreement with an fp32 forward: 97.4\% top-1, taken as the noise floor of all fidelity numbers); traces stored in bf16 (the maximum absolute activation is 296, no fp16 overflow)\\
+Positions per window & $n_{\text{pos}}$ distinct positions drawn uniformly without replacement from $[32,255]$, \emph{excluding BOS tokens} (attention sink with massive activations); VAE: 64 per window, DiT: 32 per window\\
+Producer chunk & 64 windows per chunk (4,096 VAE positions, 2,048 DiT positions); chunks are consumed in a fixed global order over a seeded permutation of the training windows, so a window is used at most once (all training here is below one pass of the corpus)\\
+Data loading & live streaming from the frozen teacher (no cached training set); validation uses a fixed pre-computed set from the held-out documents\\
+\sect{Trace item (one position, one block)}
+Blocks & 16 (one per decoder layer); an \emph{item} is one (position, block) pair\\
+Chunk width & 31,744 values = 9 slots: \code{boundary_in} 2048, \code{ln_1_out} 2048, \code{qkv_out} 3072 (Q 2048 $+$ K 512 $+$ V 512), \code{attn_proj_out} 2048, \code{ln_2_out} 2048, \code{gate_out} 8192, \code{up_out} 8192, \code{mlp_proj_out} 2048, \code{boundary_out} 2048\\
+Slot padding & \code{boundary_in} is populated only in block 0 (embedding output) and \code{boundary_out} only in block 15 (final RMSNorm output); they are zero-padded elsewhere. Active values per item: 29,696 in blocks 0 and 15, 27,648 in blocks 1--14. Padded values are masked out of every loss term\\
+Normalization (ChunkNorm) & per-(block, value) mean and standard deviation fitted on 1,000 calibration windows (64 positions each); fixed (non-trainable). The encoder sees standardized chunks; the decoder emits raw-scale activations (``option D'')\\
+\end{longtable}
+
+% ------------------------------------------------------------------ VAE
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\textwidth}>{\raggedright\arraybackslash}p{0.70\textwidth}@{}}
+\caption{Trace VAE (run \texttt{vae\_v3\_rtx}, final checkpoint).}\label{tab:vae}\\
+\toprule
+\textbf{Item} & \textbf{Value}\\
+\midrule
+\endfirsthead
+\toprule \textbf{Item} & \textbf{Value}\\ \midrule
+\endhead
+\bottomrule
+\endfoot
+\sectfirst{Architecture}
+Overall design & one block-shared autoencoder applied to every (position, block) chunk; the encoder is block-agnostic (no block index, position or prompt), the decoder is conditioned on the block index only\\
+Encoder & Linear $31{,}744\!\to\!4096$; 2 pre-norm residual MLP blocks (LayerNorm, Linear $4096\!\to\!4096$, GELU, Linear $4096\!\to\!4096$; second linear scaled by $1/\sqrt{2k}$ at init, $k=2$); LayerNorm $+$ GELU; two heads Linear $4096\!\to\!512$ for $\mu$ and $\log\sigma^2$\\
+Decoder & concatenate $z$ (512) with a learned block embedding (16 $\times$ 64); Linear $576\!\to\!4096$; 2 residual blocks as above, each followed after its LayerNorm by FiLM $(1+\gamma)\,h+\beta$ with $(\gamma,\beta)$ a zero-initialised linear map of the block embedding; LayerNorm $+$ GELU; Linear $4096\!\to\!31{,}744$\\
+Latent & 512 per block; 16 $\times$ 512 = 8,192 per position\\
+Parameters & 402,007,040 (encoder 201,372,672; decoder 200,634,368)\\
+Precision & bf16 autocast for the forward pass; parameters, optimizer state and losses in fp32\\
+\sect{Objective}
+Reconstruction & per-value squared error weighted by $1/\sigma^2$ of ChunkNorm (padded values excluded), divided by the number of active values; block multipliers 4 for blocks 0 and 15 and 1 elsewhere, slot multipliers 1, the whole weight grid rescaled by $1/1.399$ to mean 1 over active values\\
+KL & KL$(q(z|x)\,\|\,\mathcal N(0,I))$ per latent dimension, averaged over dimensions; free bits 0.1 nat per dimension (batch-mean KL per dimension clamped from below, evaluated on micro-batches of 1,024 items); $\beta$ rises linearly from 0 to $\beta_{\max}=0.003$ over the first 400,000 steps and stays there\\
+Other loss terms & none (no terminal-readout / logit loss; it was removed on 2026-11-28 and this run never used it)\\
+Sampling & reparameterised $z$ during training\\
+\sect{Optimization}
+Optimizer & Adam ($\beta_1=0.9$, $\beta_2=0.999$, no weight decay)\\
+Batch & 8,192 items per optimizer step (= 512 positions $\times$ 16 blocks), accumulated from micro-batches of 1,024 items (elastic: 1--2 GPUs, per-GPU 4,096 or 8,192 items)\\
+Learning rate & peak $5\times10^{-4}$ (best of $5\times10^{-4}$, $10^{-3}$ and $2\times10^{-3}$ in a 20k-step sweep at global batch 2,048; the $10^{-3}$ arms used other block weights, so that comparison is confounded); linear warmup over 5,000 steps; constant until step 451,580; then linear decay to $0.1\times$ ($5\times10^{-5}$) over 67,737 steps (warmup--stable--decay, decay triggered manually)\\
+Gradient clipping & global norm 1.0\\
+Steps & 519,317 completed (the nominal budget of 2,343,750 steps was cut short by the decay trigger)\\
+Seed & 42\\
+\sect{Data seen}
+Positions & 265,890,304 (= 519,317 $\times$ 512)\\
+Items & 4,254,244,864 (positions $\times$ 16 blocks)\\
+Windows (approx.) & 4.15 million, each used once with 64 sampled positions (about 13\% of the 30.97 million windows)\\
+Training time & 42,143 s (11.7 h) of training over 4 elastic links: 2 $\times$ RTX Pro 6000 (2 links), 2 $\times$ B200, 1 $\times$ RTX Pro 6000; one W\&B run\\
+\sect{Final validation (fixed held-out set)}
+Reconstruction & weighted recon loss 0.398 (unweighted 0.443), KL 2.45 (per-dimension average), terminal-block MSE 1.15 (raw units)\\
+Teacher agreement & decoding the reconstructed terminal chunk through the Llama head: top-1 agreement with the teacher 0.5285, top-5 overlap 0.5755, KL(teacher $\|$ student) 0.976 (2,000-position in-flight subset)\\
+Latent usage & 8,192 of 8,192 latent units active, 343 dimensions at the free-bits floor, minimum per-block reconstruction cosine 0.866\\
+\end{longtable}
+
+% ------------------------------------------------------------------ DiT-B
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\textwidth}>{\raggedright\arraybackslash}p{0.70\textwidth}@{}}
+\caption{DiT-B (run \texttt{dit\_B\_plain}, paused at step 60,476; not annealed).}\label{tab:dit}\\
+\toprule
+\textbf{Item} & \textbf{Value}\\
+\midrule
+\endfirsthead
+\toprule \textbf{Item} & \textbf{Value}\\ \midrule
+\endhead
+\bottomrule
+\endfoot
+\sectfirst{What is modelled}
+Target & the posterior mean $\mu$ of the frozen VAE encoder for all 16 block tokens of a position (16 $\times$ 512), standardized per (block, dimension) with statistics fitted on 20,480 training positions (every dimension kept; no dead-dimension mask)\\
+Generative model & rectified flow, $x_t=(1-t)\,z_0+t\,\epsilon$, velocity target $\epsilon-z_0$; samples by Euler integration from $t=1$ to $0$ (training-time diagnostics use 25 steps)\\
+Training time $t$ & logit-normal (mean 0, std 1) per sample; with probability 0.10 per batch an independent $t$ for each of the 16 tokens\\
+\sect{Architecture}
+Block tokens & 16 tokens (one per traced block): Linear $512\!\to\!768$ plus a learned depth embedding (16 $\times$ 768)\\
+Transformer & 12 layers, $d_{\text{model}}=768$, 12 heads (head dim 64), SwiGLU MLP of width 2048, adaLN-Zero (PixArt ordering: modulated self-attention over the 16 tokens, then unmodulated cross-attention, then modulated MLP); final adaLN and a zero-initialised Linear $768\!\to\!512$ to the velocity\\
+Per-token conditioning vector & sinusoidal-MLP embedding of the per-token $t$, plus an embedding of the traced position $T\in[0,256)$ (an extra ``null'' row when no token is visible), plus a projection of the mean encoder state over visible slots\\
+Cross-attention keys/values & the conditioner's output at all window slots (width 1024, separate K and V projections); pre-sequence slots and the run of hidden slots before the first visible token are removed from the keys (exact; implemented with span buckets)\\
+Conditioner (prefix encoder) & Llama-3.2-1B-Instruct token embedding table (frozen) plus one learned \code{[MASK]} vector; Llama decoder layers 0 and 1, made bidirectional (no causal mask, RoPE with $\theta=5\times10^{5}$ kept) and fine-tuned; RMSNorm and Linear $2048\!\to\!1024$ (new head, trained)\\
+Parameters & DiT 164,653,824; trainable conditioner 123,745,280 (the frozen embedding table is not counted); total trainable 288,399,104\\
+\sect{Padding and masking of the condition}
+Window & the $W=256$ tokens ending at the traced position $T$ (slot 255 is the token at $T$)\\
+Pre-sequence slots & slots before the start of the window (negative position) are absent: masked out of the encoder and cross-attention keys, distinct from hidden slots\\
+Hidden slots & hidden tokens are replaced by the reserved token id 128002 (\code{<|reserved_special_token_0|>}), which the encoder maps to the learned \code{[MASK]} vector; hidden slots inside the sequence are attended to like tokens\\
+Regimes (per sample) & null 0.10 (all slots hidden, the unconditional prior over prefixes; $T$ is also dropped); suffix 0.75 (the last $m+1$ tokens visible); holes 0.15 (each slot hidden with probability $r\sim U(0,0.5)$, the last slot always visible); span regime disabled\\
+Suffix length $m$ & mixture over $\{0\}$ (0.15), uniform $[1,8]$ (0.45), uniform $[9,254]$ (0.25), $\{255\}$ = full window (0.15)\\
+\sect{Loss}
+Per-sample loss & mean squared error of the velocity over 16 $\times$ 512 values, with block weights 4 for blocks 0 and 15 and 1 elsewhere, normalised to mean 1 over blocks (2.909 and 0.727); no $t$-dependent weighting; no auxiliary head or readout loss (removed 2026-11-28)\\
+\sect{Optimization}
+Optimizer & AdamW ($\beta_1=0.9$, $\beta_2=0.999$, weight decay 0)\\
+Learning rates & $10^{-4}$ for the DiT and for the new conditioner head and \code{[MASK]} vector; $10^{-5}$ ($0.1\times$) for the two pretrained Llama layers; 2,000 warmup steps then constant (the final 15\% linear decay to $0.1\times$ of the warmup--stable--decay schedule was \emph{not} reached)\\
+Gradient clipping & global norm 1.0\\
+EMA & decay 0.9999 (the EMA weights are the ones evaluated)\\
+Batch & 4,096 positions per step, accumulated from micro-batches of 512 (elastic: 1--2 GPUs)\\
+Precision & bf16 autocast; fp32 parameters, EMA and optimizer state\\
+Seed & 0\\
+Nominal budget & 122,070 steps (0.5 billion positions); training stopped at 60,476 steps (49.5\%)\\
+\sect{Data seen}
+Positions & 247,709,696 (= 60,476 $\times$ 4,096), 32 sampled positions per window\\
+Windows (approx.) & 7.74 million, each used once (about 25\% of the 30.97 million windows)\\
+Training time & 133,307 s (37.0 h) of training over 12 elastic links (6 on 1 GPU, 6 on 2 GPUs; RTX Pro 6000 in 11 links, B200 in 1); one W\&B run\\
+Frozen VAE & the final VAE of Table~\ref{tab:vae} (sha256 prefix \texttt{31fd59fdbf273305})\\
+\sect{Diagnostics at the last evaluation (step 60,000; fixed held-out subset)}
+Flow loss & validation loss 0.664 (raw weights), 0.679 (EMA)\\
+Decoded top-1 & top-1 agreement with the teacher after decoding the sampled latent: 0.270 with the full prefix, 0.043 unconditional (null), 0.023 with a shuffled prefix; the VAE reconstruction of the same positions gives 0.541 (the ceiling for the DiT); teacher perplexity 22.3, perplexity with the full prefix 333 (VAE reconstruction 54.7)\\
+\end{longtable}
+
+\paragraph{Notes and caveats.}
+\begin{itemize}
+\item \textbf{Elastic training.} Both runs were trained as chains of short jobs on whatever 1--2 GPUs were available (RTX Pro 6000 and B200). The optimizer step and the data stream were defined by the global batch, so the number of GPUs per link changed only the gradient-accumulation factor; resumes continued at an exact global data position (no window repeated or skipped).
+\item \textbf{VAE.} No terminal-readout loss was used; earlier sweep arms (20k steps, global batch 2,048) that did use it reached a higher teacher-agreement top-1 (0.69), so those numbers are not comparable to this run. The learning-rate decay was triggered manually when the in-flight top-1 had plateaued near 0.52, and added only about $+0.007$ top-1.
+\item \textbf{Window overlap between stages.} The VAE and the DiT consume the same seeded window order (chunk $c$ is the same 64 windows in both), so the 4.15 million windows of the VAE are among the first windows of the DiT's 7.74 million; the sampled positions are drawn separately per stage (64 vs.\ 32 per window) and are not guaranteed to be disjoint. All windows come from training-split documents; no validation document was ever used.
+\item \textbf{DiT-B.} The checkpoint is the un-annealed EMA at the constant-learning-rate phase of its schedule (paused deliberately; it can be resumed and annealed). The standardization statistics come from 20,480 training positions. DiT-L (24 layers, $d_{\text{model}}=1024$, 16 heads, learning rate $7\times10^{-5}$, otherwise identical) is still training.
+\item \textbf{Reproducibility.} Run directories and checkpoints are listed in the artifact ledger (\texttt{llama1b\_}\allowbreak\texttt{artifact\_}\allowbreak\texttt{ledger.md}); W\&B project \texttt{specdec-af-llama1b} (VAE run \texttt{f96803c3b313}, DiT-B run \texttt{ad0bf83b2440}).
+\end{itemize}
+
+\end{document}
