@@ -1,6 +1,6 @@
 # Llama-3.2-1B-Instruct VAE / DiT: artifact ledger (where everything is)
 
-Model: `meta-llama/Llama-3.2-1B-Instruct` (GLP used the base model: deliberate deviation, state it in the report). Updated 2026-11-30 21:30.
+Model: `meta-llama/Llama-3.2-1B-Instruct` (GLP used the base model: deliberate deviation, state it in the report). Updated 2026-12-01 19:30.
 AICR user `biggs_s_neu`, Explorer user `biggs.s`. Code: repo `main` (`COMMIT` file in `~/SDAF` on AICR and `~/sdaf-llama` on Explorer). The GPT-2 pipeline lives in separate paths (`~/sdaf-gpt2`, `/scratch/biggs.s/specdec_af`, `/scratch/biggs.s/huggingface_cache`); `aicr_env.sh` refuses to run a Llama job against it (`scripts/aicr/assert_llama_env.py`).
 
 ## Inputs (frozen)
@@ -27,16 +27,19 @@ AICR user `biggs_s_neu`, Explorer user `biggs.s`. Code: repo `main` (`COMMIT` fi
 - `smoke_vae_*`, `rehearsal_vae` (chain rehearsal, mirror deleted), `sweep_vae_v3_*` (9 arms, all failed at start on 11-24, empty), kept only as provenance.
 - Explorer `/scratch/biggs.s/specdec_af_llama/outputs/train/sweep_vae_v3_x_d512_{lr5e-4,lr2e-3,w2,flat}`: the four finished 20k-step arms (global batch 2048, trained WITH the readout KL): top-1 0.688 / 0.360 / 0.405 / 0.417.
 
-## DiT-B and DiT-L (queued 2026-11-30 21:25, automatically after final.pt)
-- Elastic multi-shape chains, 6 seeds each for link 1 (the first to start cancels its siblings and fans out 6 seeds for the next link): DiT-B jobs 1993258-1993263, DiT-L jobs 1993264-1993269. Shapes: rtx-devel 2xRTX 4 h, rtx-devel 1xRTX 4 h, rtx-devel 1xRTX 2 h, b200-devel 2xB200 4 h, preemptable 2xB200 4 h, rtx-batch 1xRTX 2 h.
-- Inputs: VAE `final.pt` above. Launch values: `outputs/launch/dit_{B,L}_plain.env` (DIT_SIZE, VAE_CHECKPOINT, N_STEPS=122070, LR 1e-4 B / 7e-5 L, flow, z_source mu, train_half all, seed 0). Global batch 4096 (micro 512), wsd (decay_now.sh dit dit_B_plain to stop early on an annealed model), no head-KL / dead-dim mask.
-- Outputs (when they run): `.../outputs/ldm/dit_{B,L}_plain/` (checkpoints, milestones, final.pt, manifest, inflight.jsonl, samples/), latent tables `.../outputs/latents/dit_{B,L}_plain_src/`, locks `ACTIVE_LINK`; W&B project `specdec-af-llama1b` (groups dit-B / dit-L); /work mirror under `llama1b/outputs/ldm/`.
+## DiT-B and DiT-L (RUNNING since 2026-11-30 21:26; elastic multi-shape chains, ~22 h in, near-continuous duty)
+- Inputs: VAE `final.pt` (sha256 prefix `31fd59fdbf273305`). Launch values `outputs/launch/dit_{B,L}_plain.env` (recorded per run in `launch_effective.env`): N_STEPS 122,070 nominal (0.5B positions), global batch 4096 / micro 512, LR 1e-4 (B) / 7e-5 (L), flow, z_source mu, train_half all, seed 0, lr_schedule wsd (decay not triggered yet; `bash scripts/aicr/decay_now.sh dit dit_B_plain`), no head-KL / dead-dim mask, Instruct conditioner.
+- Progress at 2026-12-01 19:25: DiT-B step ~32.3k (26%), DiT-L step ~34.3k (28%) after 7-8 links each (shapes that started: b200-devel 2xB200, rtx-devel 1-2xRTX, rtx-batch 1xRTX). Train loss B 0.715 / L 0.619; val raw loss at 30k: B 0.725 / L 0.633 (EMA still warming: 0.90 / 0.76). In-flight (val subset, 25 Euler steps) top-1 at full prefix: B 0.195 / L 0.203 at step 30k (0.057 / 0.066 at 10k), ppl@mfull 586 / 626 vs teacher 22.3; shuffled-minus-full top-1 -0.16 / -0.18 (the conditioner is used). At about 1.45k steps/h each, the nominal end is ~60 h away; stop earlier with the decay trigger.
+- Run dirs (AICR): `/scratch/biggs_s_neu/specdec_af_llama/outputs/ldm/dit_{B,L}_plain/`: `checkpoints/step_*.pt` (resume, newest 3), `milestones/step_00001221/12207/24414.pt` (weights+EMA), `training_log.csv`, `val_history.json`, `inflight.jsonl`, `samples/`, `launch_*`, `wandb_*`, `ACTIVE_LINK` (lock). Latent tables: `outputs/latents/dit_{B,L}_plain_src/`.
+- W&B (project `specdec-af-llama1b`): DiT-B run `ad0bf83b2440`, DiT-L run `3cf2770e32e0` (https://forge.coreweave.com/wandb/scottbiggs2001-northeastern-university/specdec-af-llama1b/runs/<id>).
+- /work mirror: `/work/neu/p2026_0038_neu/biggs_s_neu/llama1b/outputs/ldm/dit_{B,L}_plain/` (the whole llama1b mirror is 29 GB; /work 171 GB free: watch it, each DiT milestone is multi-GB).
+- Evaluations (VAE and DiT): ON HOLD per the user (12-01), the eval suite may be revamped. The dry run on smoke artifacts passed (job 1906996).
 
 ## Scratch usage worth cleaning later (not touched)
 - AICR `outputs/ldm/` 252 G: `smoke_dit_*` (8 dirs). Candidates for deletion once nothing references them.
 - AICR `outputs/latents/smoke_vae_*` 2.9 G.
 
-## Queue (2026-11-30 21:30)
-- AICR DiT-B seeds 1993258-1993263 and DiT-L seeds 1993264-1993269 (pending; 1993258 and 1993261 are next in line).
-- AICR `vae-main` 1906989 (8xB200, cosine, run `vae_v3_main`, a SEPARATE 1.2B-position VAE with different recipe details): still pending (estimate 12-01 03:18). Redundant now that `vae_v3_rtx` finished; kept because you asked me not to move it. Decide whether to cancel.
+## Queue (2026-12-01 19:25)
+- AICR: DiT-B link 2007306 (2xB200 b200-devel, running) + 6 queued seeds for its next link (2009642-2009647); DiT-L link 2008964 (1xRTX rtx-devel, running) + 6 queued seeds (2009813-2009818).
+- AICR `vae-main` 1906989 (separate 1.2B-position VAE `vae_v3_main`): CANCELLED 2026-12-01 (redundant after `vae_v3_rtx`); no `vae_v3_main` run dir was ever created.
 - Explorer: nothing of mine queued.
