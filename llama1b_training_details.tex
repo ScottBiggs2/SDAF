@@ -2,7 +2,7 @@
 % Numbers are read from the run records (training_summary.json, launch_effective.env, logs) of
 %   VAE  run vae_v3_rtx   (final checkpoint, step 519,317)
 %   DiT  run dit_B_plain  (paused at step 60,476 of a nominal 122,070; NOT decayed)
-% Status date: 2026-12-02.  DiT-L is still training; add its column when it finishes.
+% Status date: 2026-12-04 23:50.  DiT-L (Table 4) is IN PROGRESS: update the rows marked with a dagger once it completes.
 \documentclass[10pt]{article}
 \usepackage[margin=0.9in]{geometry}
 \usepackage{booktabs}
@@ -27,7 +27,7 @@
 All models operate on activation \emph{traces} of the frozen \texttt{meta-llama/Llama-3.2-1B-Instruct}
 (16 decoder layers, $d_{\text{model}}=2048$, 32 attention heads with 8 key/value heads, MLP width 8192,
 vocabulary 128,256). Table~\ref{tab:data} describes the shared data pipeline, Table~\ref{tab:vae} the VAE
-and Table~\ref{tab:dit} the DiT-B. A per-model caveat list follows the tables.
+Table~\ref{tab:dit} the DiT-B and Table~\ref{tab:ditl} the DiT-L (differences from DiT-B and training status). A caveat list follows the tables.
 
 % ------------------------------------------------------------------ shared data
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\textwidth}>{\raggedright\arraybackslash}p{0.70\textwidth}@{}}
@@ -147,13 +147,45 @@ Flow loss & validation loss 0.664 (raw weights), 0.679 (EMA)\\
 Decoded top-1 & top-1 agreement with the teacher after decoding the sampled latent: 0.270 with the full prefix, 0.043 unconditional (null), 0.023 with a shuffled prefix; the VAE reconstruction of the same positions gives 0.541 (the ceiling for the DiT); teacher perplexity 22.3, perplexity with the full prefix 333 (VAE reconstruction 54.7)\\
 \end{longtable}
 
+% ------------------------------------------------------------------ DiT-L
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\textwidth}>{\raggedright\arraybackslash}p{0.70\textwidth}@{}}
+\caption{DiT-L (run \texttt{dit\_L\_plain}): differences from DiT-B (Table~\ref{tab:dit}) and training status. \textbf{In progress}; rows marked $\dagger$ must be updated when the run finishes.}\label{tab:ditl}\\
+\toprule
+\textbf{Item} & \textbf{Value}\\
+\midrule
+\endfirsthead
+\toprule \textbf{Item} & \textbf{Value}\\ \midrule
+\endhead
+\bottomrule
+\endfoot
+\sectfirst{Same as DiT-B}
+Everything not listed below & data pipeline, target (standardized $\mu$ of the same frozen VAE), flow objective and $t$ sampling, conditioner (Llama layers 0--1, bidirectional, \code{[MASK]}) and its padding/masking, loss and block weights, AdamW and its settings, 2,000 warmup steps, gradient clipping, EMA 0.9999, global batch 4,096 positions (micro-batches of 512), bf16, seed 0, nominal budget 122,070 steps (0.5 billion positions)\\
+\sect{Architecture}
+Transformer & 24 layers, $d_{\text{model}}=1024$, 16 heads (head dim 64), SwiGLU MLP of width 2,752; cross-attention keys/values are projected from the 1024-wide conditioner output\\
+Parameters & DiT 561,824,256; trainable conditioner 123,745,280 (unchanged); total trainable 685,569,536\\
+\sect{Optimization}
+Learning rates & $7\times10^{-5}$ for the DiT and the new conditioner head and \code{[MASK]} vector; $7\times10^{-6}$ ($0.1\times$) for the two pretrained Llama layers (DiT-B: $10^{-4}$ and $10^{-5}$)\\
+Schedule & warmup--stable--decay: 2,000 warmup steps, constant until step 103,760, then linear decay to $0.1\times$ (to $7\times10^{-6}$) over 18,310 steps, ending at the nominal step 122,070 (the decay phase is the last 15\% of the budget and was reached by DiT-L; DiT-B was paused before it)\\
+\sect{Data seen}
+Positions & 473,702,400 at step 115,650 (= 115,650 $\times$ 4,096; 94.7\% of the plan); planned total 499,998,720 at step 122,070 ($\dagger$ final)\\
+Windows (approx.) & 14.8 million so far, 15.6 million planned (about 50\% of the 30.97 million windows), each used once\\
+Training time & 89.1 h of training at step 114,926, over 29 elastic links so far (1--2 GPUs per link: B200 $\times$ 2 in 7 links, RTX Pro 6000 in 22 links, including the running one); one W\&B run ($\dagger$ final: total hours and links)\\
+\sect{Status and projected completion}
+Progress (2026-12-04 23:47) & step 115,650 of 122,070 (94.7\%), 6,420 steps remaining, learning rate $2.9\times10^{-5}$ (mid-decay)\\
+Projected finish $\dagger$ & about \textbf{2026-12-05 06:00--08:00 EST}, plausibly anywhere from 03:00 to 11:00. Basis: the last 24 h averaged about 1.0k steps per hour (about 1.5k per hour on 2$\times$RTX and B200 links, about 0.6k per hour on 1$\times$RTX two-hour links); the next link decides which. The run ends by itself with \code{final.pt}\\
+\sect{Diagnostics at the last evaluation (step 110,000; fixed held-out subset)}
+Flow loss & validation loss 0.524 (raw weights), 0.523 (EMA); DiT-B at step 60,000: 0.664 / 0.679\\
+Decoded top-1 & top-1 agreement with the teacher after decoding the sampled latent: 0.285 with the full prefix (DiT-B at 60k: 0.270), 0.027 unconditional, 0.023 with a shuffled prefix; the VAE reconstruction of the same positions gives 0.541; perplexity with the full prefix 253 (teacher 22.3, VAE reconstruction 54.7); latent cosine to the VAE $\mu$ at full prefix 0.738 ($\dagger$ replace with the final-checkpoint numbers)\\
+\end{longtable}
+
 \paragraph{Notes and caveats.}
 \begin{itemize}
 \item \textbf{Elastic training.} Both runs were trained as chains of short jobs on whatever 1--2 GPUs were available (RTX Pro 6000 and B200). The optimizer step and the data stream were defined by the global batch, so the number of GPUs per link changed only the gradient-accumulation factor; resumes continued at an exact global data position (no window repeated or skipped).
 \item \textbf{VAE.} No terminal-readout loss was used; earlier sweep arms (20k steps, global batch 2,048) that did use it reached a higher teacher-agreement top-1 (0.69), so those numbers are not comparable to this run. The learning-rate decay was triggered manually when the in-flight top-1 had plateaued near 0.52, and added only about $+0.007$ top-1.
 \item \textbf{Window overlap between stages.} The VAE and the DiT consume the same seeded window order (chunk $c$ is the same 64 windows in both), so the 4.15 million windows of the VAE are among the first windows of the DiT's 7.74 million; the sampled positions are drawn separately per stage (64 vs.\ 32 per window) and are not guaranteed to be disjoint. All windows come from training-split documents; no validation document was ever used.
-\item \textbf{DiT-B.} The checkpoint is the un-annealed EMA at the constant-learning-rate phase of its schedule (paused deliberately; it can be resumed and annealed). The standardization statistics come from 20,480 training positions. DiT-L (24 layers, $d_{\text{model}}=1024$, 16 heads, learning rate $7\times10^{-5}$, otherwise identical) is still training.
-\item \textbf{Reproducibility.} Run directories and checkpoints are listed in the artifact ledger (\texttt{llama1b\_}\allowbreak\texttt{artifact\_}\allowbreak\texttt{ledger.md}); W\&B project \texttt{specdec-af-llama1b} (VAE run \texttt{f96803c3b313}, DiT-B run \texttt{ad0bf83b2440}).
+\item \textbf{DiT-B.} The checkpoint is the un-annealed EMA at the constant-learning-rate phase of its schedule (paused deliberately; it can be resumed and annealed). The standardization statistics come from 20,480 training positions. DiT-L (Table~\ref{tab:ditl}) differs only in size and learning rate and is still training.
+\item \textbf{DiT-L.} It reached the decay phase of the warmup--stable--decay schedule on its own (decay starts at step 103,760), so its final checkpoint will be annealed whereas the DiT-B checkpoint is not. For a same-step comparison without annealing, DiT-L has a weights-and-EMA milestone at step 61,035 (DiT-B is paused at step 60,476); losses and top-1 at equal steps are reported by the in-flight evaluation.
+\item \textbf{Reproducibility.} Run directories and checkpoints are listed in the artifact ledger (\texttt{llama1b\_}\allowbreak\texttt{artifact\_}\allowbreak\texttt{ledger.md}); W\&B project \texttt{specdec-af-llama1b} (VAE run \texttt{f96803c3b313}, DiT-B run \texttt{ad0bf83b2440}, DiT-L run \texttt{3cf2770e32e0}).
 \end{itemize}
 
 \end{document}
