@@ -1,6 +1,6 @@
 # Llama-3.2-1B-Instruct VAE / DiT: artifact ledger (where everything is)
 
-Model: `meta-llama/Llama-3.2-1B-Instruct` (GLP used the base model: deliberate deviation, state it in the report). Updated 2026-12-02 16:00.
+Model: `meta-llama/Llama-3.2-1B-Instruct` (GLP used the base model: deliberate deviation, state it in the report). Updated 2026-12-05.
 AICR user `biggs_s_neu`, Explorer user `biggs.s`. Code: repo `main` (`COMMIT` file in `~/SDAF` on AICR and `~/sdaf-llama` on Explorer). The GPT-2 pipeline lives in separate paths (`~/sdaf-gpt2`, `/scratch/biggs.s/specdec_af`, `/scratch/biggs.s/huggingface_cache`); `aicr_env.sh` refuses to run a Llama job against it (`scripts/aicr/assert_llama_env.py`).
 
 ## Inputs (frozen)
@@ -31,17 +31,26 @@ AICR user `biggs_s_neu`, Explorer user `biggs.s`. Code: repo `main` (`COMMIT` fi
 - **VAE** `vae_v3_rtx` final: `/scratch/biggs_s_neu/specdec_af_llama/outputs/train/vae_v3_rtx/checkpoints/final.pt` (sha256 prefix `31fd59fdbf273305`; mirror `/work/neu/p2026_0038_neu/biggs_s_neu/llama1b/outputs/train/vae_v3_rtx/checkpoints/final.pt`), 519,317 steps, 265.9M positions, in-flight top-1 0.5285.
 - **DiT-B** `dit_B_plain`, **PAUSED** (no decay) at step **60,476 / 122,070** (~247M positions, lr 1e-4 constant phase). Use `outputs/ldm/dit_B_plain/saved/step_00060476_resume.pt` (full train state with EMA; sha256 `9dd6d60262c138c4...5258a110`, identical copies on scratch `checkpoints/step_00060476.pt`, scratch `saved/`, and `/work/.../llama1b/outputs/ldm/dit_B_plain/saved/`). Weights+EMA milestones (scratch and /work): steps 1,221 / 12,207 / 24,414 / 36,621 / 48,828. Latent table: scratch `outputs/latents/dit_B_plain_src` and `/work/.../llama1b/outputs/latents/dit_B_plain_src` (961 MB). `PAUSED.md` in the run dir (scratch and /work) has the exact resume command. Last in-flight at 60k: top-1 at full prefix 0.27, ppl 333 (teacher 22.3); val raw loss 0.664, EMA 0.679.
 
-## DiT-L `dit_L_plain` (RUNNING, the priority run; elastic multi-shape chain)
-- Inputs: VAE `final.pt` above. Launch values `outputs/launch/dit_L_plain.env` / run-dir `launch_effective.env`: N_STEPS 122,070 nominal (0.5B positions), global batch 4096 / micro 512, LR 7e-5, flow, z_source mu, train_half all, seed 0, wsd (decay not triggered; `bash scripts/aicr/decay_now.sh dit dit_L_plain`), no head-KL / dead-dim mask, Instruct conditioner.
-- Progress 2026-12-02 15:50: step ~51.6k (42%), train loss 0.582, val raw 0.587 / EMA 0.608 at 50k (B at the same step: 0.679 / 0.709), in-flight top-1 0.26 at 50k, ppl 357. Running link 2020561 (1xRTX rtx-batch) plus 6 queued seeds for the next link (2022122-2022127); with B paused L gets the small-job slots alone.
-- Run dir: `/scratch/biggs_s_neu/specdec_af_llama/outputs/ldm/dit_L_plain/` (`checkpoints/` newest 3 resume, `milestones/` weights+EMA at 1,221 / 12,207 / 24,414 / 36,621 / 48,828 (61,035 next), logs, `val_history.json`, `inflight.jsonl`, `samples/`); latent table `outputs/latents/dit_L_plain_src/`; W&B run `3cf2770e32e0`; /work mirror `/work/.../llama1b/outputs/ldm/dit_L_plain/` (24 GB at last check).
+## DiT-L `dit_L_plain` (COMPLETE 2026-12-05 09:51 EST)
+- Inputs: VAE `final.pt` above. Launch values `outputs/launch/dit_L_plain.env` / run-dir `launch_effective.env`: N_STEPS 122,070 (0.5B positions), global batch 4096 / micro 512, LR 7e-5 (Llama layers 7e-6), flow, z_source mu, train_half all, seed 0, wsd (decay from step 103,760), no head-KL / dead-dim mask, Instruct conditioner.
+- Result: **step 122,070 = 499,998,720 positions**, 99.5 h of training (358,077 s) over 35 elastic links (28 RTX Pro 6000, 7 B200; 19 single-GPU, 16 dual), one W&B run. Final val loss 0.5124 raw / 0.5151 EMA; in-flight (step 122,070) top-1 at full prefix 0.297, null 0.029, shuffled 0.023, ppl 233 (teacher 22.3, VAE floor 54.7), latent cosine 0.750. Top-1 trajectory (mfull): 0.066 @10k, 0.203 @30k, 0.26 @50k, 0.271 @70k, 0.279 @90k, 0.285 @110k, 0.297 @122k.
+- Run dir: `/scratch/biggs_s_neu/specdec_af_llama/outputs/ldm/dit_L_plain/`: **`checkpoints/final.pt`** (10,475,142,937 B; sha256 prefix `c35e3b7035052413`; full state incl. EMA), resume checkpoints `step_00120794/121394/121994.pt` (scratch only, deletable), `milestones/` weights+EMA at steps 1,221 / 12,207 / 24,414 / 36,621 / 48,828 / 61,035 / 73,242 / 85,449 / 97,656 / 109,863 (4.99 GB each), logs, `val_history.json`, `inflight.jsonl`, `training_summary.json`; latent table `outputs/latents/dit_L_plain_src/`; W&B run `3cf2770e32e0`.
+- /work mirror (final.pt + 10 milestones + logs, 57 GB): `/work/neu/p2026_0038_neu/biggs_s_neu/llama1b/outputs/ldm/dit_L_plain/`; /work has 121 GB free (12-05).
 - DiT-B W&B run `ad0bf83b2440` (project `specdec-af-llama1b`).
-- Evaluations (VAE and DiT): ON HOLD per the user (12-01), the eval suite may be revamped. Smoke dry run passed (job 1906996).
+- Evaluations (VAE and DiT): ON HOLD per the user (12-01), the eval suite is being revamped (see `llama1b_eval_plan_1202.md`).
+
+## HuggingFace backup (private; account ScottBiggs2; upload from the laptop because the AICR token is read-only)
+Uploaded 2026-12-05 (finished 17:06 EST), all private, every file's sha256 verified against the hub and against the sha256 computed on AICR. Each repo has a model card with the Llama 3.2 licence note ("Built with Llama"; the DiT conditioner holds fine-tuned Llama layers, so keep private unless the licence terms are checked). Staging copy deleted. Upload script: `scripts/aicr/hf_upload_llama1b.py` (`--print-map` lists sources, `--stage DIR` uploads).
+| Repo | Contents | Size |
+|---|---|---|
+| `ScottBiggs2/Llama-3.2-1B-Instruct-trace-VAE-v3` | `checkpoints/final.pt` (sha `31fd59fd...`), 3 milestones, `chunk_norm_stats.pt`, config, run logs | 9.7 GB |
+| `ScottBiggs2/Llama-3.2-1B-Instruct-trace-DiT-L` | `checkpoints/final.pt` (sha `c35e3b70...`), `milestones/step_00061035.pt`, latent index, run logs | 15.5 GB |
+| `ScottBiggs2/Llama-3.2-1B-Instruct-trace-DiT-B` | `checkpoints/step_00060476_resume.pt` (sha `9dd6d602...`), `PAUSED.md`, latent index, run logs | 4.1 GB |
+Not on the hub: DiT-L milestones other than 61,035, the latent tables (regenerable from the VAE), the VAE resume checkpoints. The AICR HF token is read-only (`repo.content.read`); the upload ran from the laptop with the local write token.
 
 ## Scratch usage worth cleaning later (not touched)
 - AICR `outputs/ldm/` 252 G: `smoke_dit_*` (8 dirs). Candidates for deletion once nothing references them.
 - AICR `outputs/latents/smoke_vae_*` 2.9 G.
 
-## Queue (2026-12-02 16:00)
-- AICR: DiT-L link 2020561 (running) + 6 queued next-link seeds (2022122-2022127). Nothing else of mine anywhere (DiT-B seeds cancelled 12-02, `vae-main` cancelled 12-01, Explorer empty).
-- /work: 155 GB free (llama1b mirror about 46 GB).
+## Queue (2026-12-05)
+- AICR and Explorer: nothing of mine queued or running (DiT-L finished 12-05 09:51).
