@@ -113,6 +113,7 @@ def full_window_cond(seq_tokens: np.ndarray, T: np.ndarray, *, W: int = 256, dev
 
 
 def seq_tokens(tokens_dir: Path, split: int, seqs: np.ndarray, T_max: int) -> np.ndarray:
-    """``[n, T_max + 1]`` tokens of the given sequence ids from train (0) / val (1)."""
-    arr = np.load(Path(tokens_dir) / ("train.npy" if split == 0 else "val.npy"), mmap_mode="r")
-    return np.stack([np.asarray(arr[int(s) * 256:int(s) * 256 + T_max + 1]) for s in seqs]).astype(np.int64)
+    """``[n, T_max + 1]`` tokens of the given window ids from train (0) / val (1) (``TokenSequences`` layout)."""
+    from specdec_af.data.stream import TokenSequences
+    ts = TokenSequences(Path(tokens_dir) / ("train.npy" if split == 0 else "val.npy"), 256)
+    return ts.seqs(np.asarray(seqs, dtype=np.int64))[:, :T_max + 1]

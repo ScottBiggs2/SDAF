@@ -1,15 +1,19 @@
 """Real positions matching a token pattern: a corpus scan over fixed columns of the token array.
 
-The scale-1 corpus (``tokens/s1/{train,val}.npy``, uint16) is a flat array of 256-token sequences, so
-"x_T = w at position T" is column T of the ``[n_seq, 256]`` view. :func:`scan` reads the array once
-in sequence chunks and records every match of a token set in a band of columns, together with the
-four tokens before it (enough for suffix patterns up to m = 4).
+A corpus is a flat token array viewed as 256-token windows, the layout of ``data.stream.TokenSequences``:
+GPT-2 (``tokens/s1``, uint16) window i is ``tokens[i*256:(i+1)*256]``; Llama (``tokens/l1b``, meta
+``window_bos_id``) window i is ``[BOS] + tokens[i*255:(i+1)*255]``. "x_T = w at position T" is column T of
+the window view, and sequence ids are window ids, so ``TokenSequences.seqs`` returns the matched windows.
+:func:`scan` reads the array once in window chunks and records every match of a token set in a band of
+columns, together with the four tokens before it (enough for suffix patterns up to m = 4).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import numpy as np
+
+from specdec_af.data.stream import token_meta
 
 SUFFIX = 5  # stored tokens x_{T−4..T}
 
@@ -33,32 +37,52 @@ class Matches:
 
 
 def single_token_ids(tokenizer, words: list[str]) -> list[int]:
-    """GPT-2 ids of ``words`` (leading spaces included); raises if any word is not a single token."""
+    """Token ids of ``words`` (leading spaces included); raises if any word is not a single token.
+    Works for GPT-2 and Llama-3 tokenizers (special tokens such as BOS are never added)."""
     out = []
     for w in words:
-        ids = tokenizer.encode(w)
+        ids = tokenizer.encode(w, add_special_tokens=False)
         if len(ids) != 1:
-            raise ValueError(f"{w!r} is {len(ids)} GPT-2 tokens ({ids}); only single-token cells are supported")
+            raise ValueError(f"{w!r} is {len(ids)} tokens ({ids}); only single-token cells are supported")
         out.append(ids[0])
     return out
 
 
+def window_layout(tokens_path, seq_len: int = 256) -> tuple[int, int | None, int]:
+    """``(stride, bos_id, n_seq)`` of the window view (as ``TokenSequences``; bos_id None = no BOS column)."""
+    bos = token_meta(tokens_path).get("window_bos_id")
+    stride = seq_len - 1 if bos is not None else seq_len
+    n = int(np.load(tokens_path, mmap_mode="r").shape[0])
+    return stride, bos, n // stride
+
+
+def window_block(arr: np.ndarray, s: int, e: int, seq_len: int, stride: int, bos: int | None) -> np.ndarray:
+    """Windows ``s..e−1`` as ``[e − s, seq_len]`` (the raw dtype)."""
+    body = np.asarray(arr[s * stride:e * stride]).reshape(e - s, stride)
+    if bos is None:
+        return body
+    return np.concatenate([np.full((e - s, 1), bos, dtype=body.dtype), body], axis=1)
+
+
 def scan(tokens_path: str, token_ids: list[int], cols: list[int], *, seq_len: int = 256,
          chunk_seqs: int = 262144, max_seqs: int | None = None) -> Matches:
-    """All (seq, T, w) with ``tokens[seq, T] == token_ids[w]`` for T in ``cols``."""
+    """All (seq, T, w) with ``window[seq][T] == token_ids[w]`` for T in ``cols`` (window layout from the meta)."""
     arr = np.load(tokens_path, mmap_mode="r")
-    n_seq = arr.shape[0] // seq_len
+    stride, bos, n_seq = window_layout(tokens_path, seq_len)
     if max_seqs is not None:
         n_seq = min(n_seq, int(max_seqs))
-    lut = np.full(65536, -1, dtype=np.int16)
+    # one entry per possible token value: uint16 (GPT-2 scale-1) or uint32 (Llama, vocab 128,256)
+    vmax = 65536 if arr.dtype.itemsize <= 2 else max(int(max(token_ids)) + 1, 1 << 17)
+    lut = np.full(vmax, -1, dtype=np.int16)
     lut[np.asarray(token_ids)] = np.arange(len(token_ids), dtype=np.int16)
     cols = np.asarray(sorted(set(int(c) for c in cols)))
     lo = max(0, int(cols.min()) - (SUFFIX - 1))
     parts = []
     for s in range(0, n_seq, chunk_seqs):
         e = min(s + chunk_seqs, n_seq)
-        block = np.asarray(arr[s * seq_len:e * seq_len]).reshape(e - s, seq_len)
-        sub = lut[block[:, cols]]                                        # [n, n_cols]
+        block = window_block(arr, s, e, seq_len, stride, bos)
+        bc = block[:, cols]
+        sub = np.where(bc < len(lut), lut[np.minimum(bc, len(lut) - 1)], -1).astype(np.int16)                                        # [n, n_cols]
         r, c = np.nonzero(sub >= 0)
         if not len(r):
             continue

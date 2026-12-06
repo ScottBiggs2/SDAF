@@ -1,8 +1,8 @@
 """Token-pattern conditions and batched velocity queries on the trained generator.
 
-Coordinates. The DiT works on ``[B, 12, 256]`` standardized latents; dead coordinates are pinned to
-z = 0, so in training their input was always x_u = u·ε and their velocity never entered the loss.
-Every query here therefore
+Coordinates. The DiT works on ``[B, n_blocks, d]`` standardized latents (GPT-2 S2: 12 × 256; Llama-1B:
+16 × 512). Pre-11-28 checkpoints pin dead coordinates to z = 0, so in training their input was always
+x_u = u·ε and their velocity never entered the loss. For those checkpoints every query here
 
 * takes and returns **live** vectors ``[B, d_live]`` (``LiveCoords``),
 * fills the dead inputs with u·ε (fresh noise), the training input law, and
@@ -11,15 +11,17 @@ Every query here therefore
 
 A condition is the brief's token pattern {x_{T−m:T} = w_{0:m}} at target position T: the last m + 1
 window slots visible, everything else [MASK]; the null hides everything (and the DiT drops T).
+
+Checkpoints fitted after 11-28 (all Llama runs) have ``keep`` all-True: ``LiveCoords`` is then the identity
+(d_live = n_blocks · d) and the dead-coordinate handling does nothing.
 """
 from __future__ import annotations
 
 import torch
 from torch import Tensor
 
+from specdec_af.ldm.data import MASK_ID  # family-resolved: GPT-2 50257, Llama-3 128002
 from specdec_af.ldm.dit import LatentDiT, LatentLDM
-
-MASK_ID = 50257
 
 
 class LiveCoords:

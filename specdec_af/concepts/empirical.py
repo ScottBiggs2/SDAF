@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -55,6 +56,16 @@ def u_grid(t_lo: float = 1e-3, n: int = 48, t_hi: float = 0.999) -> Tensor:
     """Log-spaced noise levels on ``[t_lo, t_hi]`` (ascending, float64)."""
     return torch.logspace(torch.log10(torch.tensor(t_lo)), torch.log10(torch.tensor(t_hi)), n,
                           dtype=torch.float64)
+
+
+def u_grid_two_sided(u_min: float = 0.02, n_lo: int = 8, n_hi: float = 24, u_mid: float = 0.5,
+                     eps: float = 1e-3, extra=()) -> Tensor:
+    """Ascending float64 grid: ``n_lo`` log-spaced levels on ``[u_min, u_mid)`` and ``n_hi`` levels on
+    ``[u_mid, 1 − eps]`` log-spaced in 1 − u (dense near the noise end, where token cells commit: push-2 DiT-B
+    sanity, all weekday pairs split between t = 0.84 and 0.999 on the one-sided grid). ``extra`` levels are merged in."""
+    lo = torch.logspace(np.log10(u_min), np.log10(u_mid), n_lo + 1, dtype=torch.float64)[:-1]
+    hi = 1 - torch.logspace(np.log10(1 - u_mid), np.log10(eps), int(n_hi), dtype=torch.float64)
+    return torch.unique(torch.cat([lo, hi, torch.tensor(list(extra), dtype=torch.float64)])).sort().values
 
 
 @torch.no_grad()
