@@ -1,0 +1,12 @@
+{
+  "diffmean@B7": [0, 0.1, 0.2, 0.3, 0.5],
+  "diffmean@F": [0, 0.01, 0.02, 0.04, 0.08, 0.16],
+  "projc_x@B7": [0, 0.2, 0.5, 1.0, 2.0],
+  "projc_null@B7": [0, 0.2, 0.5, 1.0, 2.0],
+  "rcontrast_instr@B7": [0, 1, 2, 4, 8, 16],
+  "rcontrast_exemplar@B7": [0, 1, 2, 4, 8, 16],
+  "contrast_instr@F": [0, 1, 2, 4, 8],
+  "contrast_exemplar@F": [0, 1, 2, 4, 8],
+  "rtangent_instr@B7": [0, 1, 4, 16, 64],
+  "tangent_instr@F": [0, 1, 2, 4, 8, 16]
+}

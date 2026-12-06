@@ -125,24 +125,62 @@ def ancestral_step(x: Tensor, t: Tensor, s: Tensor, v: Tensor, z: Tensor | None)
 @torch.no_grad()
 def ancestral_sample(velocity: VelocityFn, noise: Tensor, *, steps: int = 50,
                      generator: torch.Generator | None = None, ts: Tensor | None = None,
-                     return_path: bool = False):
+                     return_path: bool = False, tie: int = 1):
     """g* ancestral sampler (concept-algebra brief §5): t = 1 → 0 by :func:`ancestral_step`.
 
     Its paths have the joint law of the forward chain (at the optimum), unlike the ODE, so snapshots
-    along them carry graded information. ``ts`` overrides the uniform grid (descending, 1 → 0). The
+    along them carry graded information. ``ts`` overrides the uniform grid (descending, 1 → 0; a grid
+    starting below 1 is a partial denoise from that level, see :func:`partial_ancestral`). The
     last step (s = 0) is deterministic: x̂₀. ``return_path``: also the states ``[steps + 1, B, n, d]``
-    at ``ts`` (CPU).
+    at ``ts`` (CPU). ``tie = k``: the batch is ``k`` equal groups (``[g_0; g_1; ...]``) that share the
+    per-step noise (common random numbers; the caller ties the starting state), so paired runs that differ
+    only in the condition differ only through the velocity.
     """
     x = noise
     B, n = noise.shape[:2]
+    if B % tie:
+        raise ValueError(f"batch {B} is not divisible by tie={tie}")
     ts = torch.linspace(1.0, 0.0, steps + 1) if ts is None else ts.double().cpu()
     path = [x.cpu()] if return_path else None
     for i in range(len(ts) - 1):
         t = ts[i].float().to(noise.device).expand(B, n)
         s = ts[i + 1].float().to(noise.device).expand(B, n)
         v = velocity(x, t)
-        z = torch.randn(x.shape, generator=generator).to(x.device) if float(ts[i + 1]) > 0 else None
+        z = None
+        if float(ts[i + 1]) > 0:
+            z = torch.randn((B // tie, *x.shape[1:]), generator=generator).to(x.device).repeat(tie, 1, 1)
         x = ancestral_step(x, t, s, v, z)
         if path is not None:
             path.append(x.cpu())
     return (x, torch.stack(path)) if return_path else x
+
+
+def noise_to(z0: Tensor, t0: float, eps: Tensor) -> Tensor:
+    """Forward kernel at a scalar level: ``(1 − t0)·z0 + t0·ε`` (the interpolant with a shared t)."""
+    return (1 - t0) * z0 + t0 * eps
+
+
+@torch.no_grad()
+def partial_ancestral(velocity: VelocityFn, z0: Tensor, t0: float, *, steps: int, eps: Tensor,
+                      generator: torch.Generator | None = None, tie: int = 1) -> Tensor:
+    """SDEdit with the canonical g* SDE: noise ``z0`` to ``t0`` with ``eps`` (forward kernel), then
+    :func:`ancestral_sample` on the grid ``t0 → 0`` (``steps`` uniform steps). ``t0 = 0`` returns ``z0``."""
+    if not 0.0 <= t0 <= 1.0:
+        raise ValueError(f"t0={t0} outside [0, 1]")
+    if t0 == 0.0:
+        return z0.clone()
+    ts = torch.linspace(float(t0), 0.0, steps + 1)
+    return ancestral_sample(velocity, noise_to(z0, t0, eps), ts=ts, generator=generator, tie=tie)
+
+
+def clamped_velocity(velocity: VelocityFn, known: Tensor, clamp: Tensor) -> VelocityFn:
+    """Inpainting wrapper: tokens with ``clamp [n]`` (bool) are held at ``known [B, n, d]`` with t = 0 in every
+    call (the per-token-t conditioning the DiT trained on); the sampler's state at those tokens is ignored.
+    The free tokens' update is unchanged; overwrite the clamped tokens of the result with ``known``."""
+    cm = clamp.to(known.device)
+
+    def v(x: Tensor, t: Tensor) -> Tensor:
+        x = torch.where(cm[None, :, None], known, x)
+        t = torch.where(cm[None, :], torch.zeros_like(t), t)
+        return velocity(x, t)
+    return v
