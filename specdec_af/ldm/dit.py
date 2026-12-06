@@ -59,7 +59,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from specdec_af.ldm.flow import cfg_combine, euler_sample
+from specdec_af.ldm.flow import ancestral_sample, cfg_combine, euler_sample
 from specdec_af.ldm.prefix_block import TimestepEmbedder
 from specdec_af.models.chunk_index import N_LAYERS_DEFAULT
 
@@ -344,11 +344,14 @@ class LatentLDM(nn.Module):
 
     @torch.no_grad()
     def sample(self, cond: dict, noise: Tensor, *, steps: int = 50, cfg_w: float = 1.0,
-               dit: LatentDiT | None = None) -> Tensor:
+               dit: LatentDiT | None = None, sampler: str = "ode",
+               generator: torch.Generator | None = None) -> Tensor:
         """Euler ODE t = 1 → 0 from ``noise`` (fixed noise gives paired comparisons), returned in raw
         VAE coordinates (through :class:`LatentInterface`). ``cfg_w = 1`` is the plain conditional
         model; ``dit`` overrides (e.g. EMA weights). ``objective="regress"``: one forward at t = 1 from
-        zeros (``noise`` only sets the shape; CFG combines the two predictions the same way)."""
+        zeros (``noise`` only sets the shape; CFG combines the two predictions the same way).
+        ``sampler="sde"``: the g* reverse SDE (:func:`~specdec_af.ldm.flow.ancestral_sample`, exact Gaussian-posterior
+        steps; same marginals as the ODE at the optimum), fresh noise per step from ``generator``."""
         ctx = self.encode(cond)
         nc = self.null_cond(cond) if cfg_w != 1.0 else None
         ctx_null = self.encode(nc) if nc is not None else None
@@ -359,7 +362,12 @@ class LatentLDM(nn.Module):
         if self.objective == "regress":
             x = v(torch.zeros_like(noise), torch.ones(noise.shape[:2], device=noise.device))
         else:
-            x = euler_sample(v, noise, steps=steps)
+            if sampler == "ode":
+                x = euler_sample(v, noise, steps=steps)
+            elif sampler == "sde":
+                x = ancestral_sample(v, noise, steps=steps, generator=generator)
+            else:
+                raise ValueError(f"sampler must be 'ode' or 'sde', not {sampler!r}")
         return self.latents.decode(x)
 
 

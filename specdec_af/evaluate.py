@@ -96,7 +96,8 @@ def load_frozen_lm(cfg: dict | None = None, device="cpu", *, model_name: str | N
     if SPEC.name == "llama32_1b":
         from specdec_af.data import stream
         if hasattr(stream, "load_frozen_llama"):
-            m = stream.load_frozen_llama(name, dtype)
+            # load_frozen_llama(name, device, dtype): keywords, so dtype never lands in the device slot
+            m = stream.load_frozen_llama(name, device=device, dtype=dtype)
         else:  # data package not merged yet: same contract
             from transformers import LlamaForCausalLM
             m = LlamaForCausalLM.from_pretrained(name, torch_dtype=dtype)
